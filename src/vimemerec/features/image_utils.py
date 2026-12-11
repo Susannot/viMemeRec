@@ -3,49 +3,67 @@
 from __future__ import annotations
 
 import io
+import math
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
 from PIL import Image
 
 from vimemerec.data.schemas import normalize_ext
+from vimemerec.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 def load_rgb_image(
     data_or_path: Union[bytes, str, Path, Image.Image],
     max_size: Optional[int] = None,
+    min_size: int = 64,
+    max_aspect_ratio: float = 20.0,
 ) -> Image.Image:
-    """Open image bytes/path safely, composite alpha onto white, seek frame 0, and resize."""
-    if isinstance(data_or_path, Image.Image):
-        img = data_or_path
-    elif isinstance(data_or_path, (bytes, bytearray)):
-        img = Image.open(io.BytesIO(data_or_path))
-    else:
-        img = Image.open(Path(data_or_path))
+    """Open image safely, composite alpha onto white, resize, and pad tiny/extreme-aspect images."""
+    try:
+        if isinstance(data_or_path, Image.Image):
+            img = data_or_path
+        elif isinstance(data_or_path, (bytes, bytearray)):
+            img = Image.open(io.BytesIO(data_or_path))
+        else:
+            img = Image.open(Path(data_or_path))
 
-    # Extract first frame for animated GIF/WEBP
-    if getattr(img, "is_animated", False):
-        try:
-            img.seek(0)
-        except Exception:
-            pass
+        # Extract first frame for animated GIF/WEBP
+        if getattr(img, "is_animated", False):
+            try:
+                img.seek(0)
+            except Exception:
+                pass
 
-    # Composite transparent regions onto white background so stickers don't turn black
-    has_transparency = (
-        img.mode in ("RGBA", "LA", "PA")
-        or (img.mode == "P" and "transparency" in img.info)
-        or ("transparency" in img.info)
-    )
-    if has_transparency:
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        bg.paste(rgba, mask=rgba.split()[3])
-        rgb = bg.convert("RGB")
-    else:
-        rgb = img.convert("RGB")
+        # Composite transparent regions onto white background so stickers don't turn black
+        has_transparency = (
+            img.mode in ("RGBA", "LA", "PA")
+            or (img.mode == "P" and "transparency" in img.info)
+            or ("transparency" in img.info)
+        )
+        if has_transparency:
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            rgb = bg.convert("RGB")
+        else:
+            rgb = img.convert("RGB")
+    except Exception as err:
+        logger.warning("Failed to decode image (%s); returning %dx%d blank placeholder.", err, min_size, min_size)
+        return Image.new("RGB", (min_size, min_size), (255, 255, 255))
 
     if max_size is not None and max_size > 0 and max(rgb.size) > max_size:
         rgb.thumbnail((max_size, max_size), Image.Resampling.BICUBIC)
+
+    w, h = rgb.size
+    target_w = max(w, min_size, int(math.ceil(h / max_aspect_ratio)))
+    target_h = max(h, min_size, int(math.ceil(w / max_aspect_ratio)))
+    if target_w != w or target_h != h:
+        canvas = Image.new("RGB", (target_w, target_h), (255, 255, 255))
+        canvas.paste(rgb, ((target_w - w) // 2, (target_h - h) // 2))
+        rgb = canvas
     return rgb
 
 

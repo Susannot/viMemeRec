@@ -37,6 +37,8 @@ Khi chạy tiền xử lý chuẩn hóa trên toàn bộ tập `context_A.zip` v
 | `762883e` | 2026-12-11 02:59 | Vá kỹ thuật: đệm ảnh (`min_size=64`, `max_aspect_ratio=20.0`), stream log real-time qua `subprocess.Popen` + `python -u`, xử lý `GITHUB_TOKEN` tùy chọn trên Colab. | `src/vimemerec/features/image_utils.py`, `notebooks/01_*.ipynb`, `notebooks/02_*.ipynb` |
 | `47475d0` | 2026-12-11 03:28 | Hoàn tất chạy toàn bộ pipeline **v1** trên Colab **NVIDIA L4** (`23,034 MiB`): trích xuất đủ feature cache, chạy 5-fold CV + Ablation + Clean `context_B` + Exam-Day dry-run (`PASSED`). | `notebooks/01_extract_and_train.ipynb` (outputs & reports) |
 | `96efea6` | 2026-12-11 03:42 | Nâng cấp mô hình **v2** dựa trên 4 nút thắt thực nghiệm từ `47475d0` (giữ nguyên toàn bộ cache `.npy` trên Drive). | `configs/default.yaml`, `splits.py`, `losses.py`, `scoring.py`, `calibrate.py`, `trainer.py`, `baselines.py`, `predict.py`, `05_eval_context_b.py` |
+| `1d6d2b9` | 2026-12-11 03:46 | Tạo nhật ký phát triển (v1->v2) & Oral Defense Q&A; cập nhật số liệu thực tế & kiến trúc v2 trong `README.md`. | [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md), [README.md](../README.md) |
+| `814bb78` | 2026-12-11 03:57 | Hoàn tất chạy thực nghiệm **v2** trên Colab **NVIDIA L4** (Steps 3–6), ghi báo cáo mới lên Drive (`ViMemeRec_Work/reports/`) và Exam-Day dry-run `PASSED` (`283` unique memes). | [01_extract_and_train.ipynb](../notebooks/01_extract_and_train.ipynb) + Drive `reports/` |
 
 ---
 
@@ -55,7 +57,7 @@ Khi chạy tiền xử lý chuẩn hóa trên toàn bộ tập `context_A.zip` v
 - **Vấn đề gặp phải**: Khi chạy `02_extract_features.py` tới batch `115/640` của `VL[context]`, pipeline dừng đột ngột với lỗi:
   `ValueError: absolute aspect ratio must be smaller than 200, got 225.0` tại `smart_resize` của `transformers`.
 - **Nguyên nhân gốc**: Tập ảnh thực tế có một số ảnh kích thước cực nhỏ hoặc dẹt (ví dụ `1x225`, `1x1`, `16x16`) vượt ngưỡng tỷ lệ khung hình tối đa `200` của processor dòng `Qwen2-VL/Qwen3-VL`.
-- **Thay đổi thực hiện (`762883e`)**: Bổ sung chuẩn hóa kích thước an toàn trong [`load_rgb_image`](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/features/image_utils.py):
+- **Thay đổi thực hiện (`762883e`)**: Bổ sung chuẩn hóa kích thước an toàn trong [`load_rgb_image`](../src/vimemerec/features/image_utils.py):
   - Đệm nền trắng căn giữa để bảo đảm cạnh tối thiểu `min_size = 64` px và tỷ lệ khung hình tối đa `max_aspect_ratio = 20.0` (không kéo dãn méo chữ hay cắt xén nội dung ảnh gốc).
   - Bọc `try/except` trả ảnh trắng placeholder `64x64` nếu gặp byte ảnh hỏng để không gián đoạn batch lớn.
 - **Kết quả**: Trích xuất toàn bộ `4,109` ảnh context và `5,903` ảnh meme trơn tru, không mất dữ liệu đã cache trước đó.
@@ -65,7 +67,7 @@ Khi chạy tiền xử lý chuẩn hóa trên toàn bộ tập `context_A.zip` v
   1. Gặp `SecretNotFoundError` khi `userdata.get(...)` truyền nhầm giá trị token thay vì tên biến Secret.
   2. Hàm `run_step()` dùng `subprocess.run(cmd, check=True)` làm Colab giữ buffer stdout/stderr, chỉ in ra khi script chạy xong hoặc lỗi.
 - **Thay đổi thực hiện (`762883e` & `96efea6`)**:
-  - Sửa cả [01_extract_and_train.ipynb](file:///home/antigravity/Susannot/viMemeRec/notebooks/01_extract_and_train.ipynb) và [02_exam_day_inference.ipynb](file:///home/antigravity/Susannot/viMemeRec/notebooks/02_exam_day_inference.ipynb) lấy `GITHUB_TOKEN` theo tên key tùy chọn (tự động fallback sang clone HTTPS public khi chưa cấu hình Secret).
+  - Sửa cả [01_extract_and_train.ipynb](../notebooks/01_extract_and_train.ipynb) và [02_exam_day_inference.ipynb](../notebooks/02_exam_day_inference.ipynb) lấy `GITHUB_TOKEN` theo tên key tùy chọn (tự động fallback sang clone HTTPS public khi chưa cấu hình Secret).
   - Nâng cấp `run_step()` dùng `subprocess.Popen` với `-u` (`PYTHONUNBUFFERED=1`) để stream thanh tiến trình `tqdm` và log từng epoch theo thời gian thực.
 
 ### 3.4. Bắt buộc smoke test & Bảo toàn cache trên Drive giữa v1 -> v2
@@ -128,64 +130,99 @@ Trọng số calibration học được ở v1: `{'dual': 1.0, 'prag': 0.0, 'c2c
 
 | Hạng mục | Kế hoạch ban đầu / v1 (`6331e32`) | Nâng cấp v2 (`96efea6`) | Lý do & Cơ sở khoa học | File mã nguồn |
 |---|---|---|---|---|
-| **Hàm mất mát Pragmatic** | Soft Cross-Entropy không trọng số lớp; `pragmatic_loss_weight = 0.30`. | Thêm **smoothed inverse-frequency `class_weight`** (lũy thừa `0.50`, clip `[0.3, 4.0]`) tính độc lập trên từng `train_df`; tăng `pragmatic_loss_weight = 0.40`. | Ép mạng học các lớp ngữ dụng thiểu số (`stance`, `function`, `target`) thay vì dự đoán lớp đa số; bảo đảm zero leakage giữa các fold. | [default.yaml](file:///home/antigravity/Susannot/viMemeRec/configs/default.yaml), [splits.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/data/splits.py), [losses.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/models/losses.py), [trainer.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/trainer.py) |
-| **Cách tính điểm `s_prag`** | Dot-product trực tiếp giữa xác suất ngữ cảnh và hồ sơ meme: `sum(P(label\|ctx) * P(label\|meme))`. | Chuyển sang **PMI / Log-Lift** so với phân phối tiên nghiệm `prag_prior_*` của train fold: `sum(P(label\|ctx) * log(P(label\|meme) / prior(label)))`. | Loại bỏ thiên lệch chọn các meme mang nhãn đa số (`neutral`/`humor`), chỉ thưởng meme có độ liên kết đặc trưng cao hơn xác suất nền. | [splits.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/data/splits.py), [scoring.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/models/scoring.py) |
-| **Khử lệch Popularity Dual-Encoder** | `logit_adjust_tau = 0.0` (InfoNCE chuẩn toàn catalog). | Bật **`logit_adjust_tau = 0.50`** trong `full_catalog_multipos_infonce`. | Giảm áp lực cộng điểm phổ biến vào similarity cosine của Dual-Encoder khi train, giữ lại khả năng phân biệt ngữ cảnh cho meme đuôi dài (`Tail(1)`). | [default.yaml](file:///home/antigravity/Susannot/viMemeRec/configs/default.yaml), [trainer.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/trainer.py) |
-| **Tiêu chí Early Stopping** | Validation chỉ dùng `s_dual + w_prag * s_prag`. | Bổ sung `log_pop` (`pop = 0.40`) vào `val_score_mat` mỗi epoch. | Đồng bộ với chế độ `logit_adjust_tau = 0.50`: khi model học biểu diễn ngữ nghĩa không thiên lệch phổ biến, điểm suy luận cuối cùng cần tái kết hợp prior phổ biến để chọn checkpoint tốt nhất. | [trainer.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/trainer.py) |
-| **Truy hồi Context-to-Context (`s_c2c`)** | Lấy trung bình top-3 similarity lớn nhất theo từng meme (`top_k = 3`). | Vectorized **Softmax-Weighted Top-K Neighbor Voting** trên `knn_neighbors = 100` hàng xóm gần nhất (`knn_temp = 0.07`, `log1p(votes * 10.0)`) + `0.15 * max_sim` tie-breaker qua `scatter_reduce_`, lọc chặt trùng `thread_id`. | Phản ánh đúng "đồng thuận đám đông" của những ngữ cảnh tương tự (meme xuất hiện dày đặc trong nhóm láng giềng gần nhất được cộng dồn phiếu có trọng số nhiệt độ). | [default.yaml](file:///home/antigravity/Susannot/viMemeRec/configs/default.yaml), [scoring.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/models/scoring.py), [baselines.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/eval/baselines.py), [predict.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/inference/predict.py) |
-| **Số kênh Hợp nhất Điểm (Score Fusion)** | **4 kênh**: `dual`, `prag`, `c2c` (frozen), `pop`. | **6 kênh**: bổ sung **`c2c_learned`** (vote trên vector ngữ cảnh `e_ctx` đã tinh chỉnh, lưu `train_e_ctx.npy` mỗi fold) và **`zeroshot`** (`Qwen3-VL + SigLIP2`). | Kết hợp cả không gian pretrained frozen (mạnh với meme hiếm/unseen) lẫn không gian đã fine-tune cho hội thoại meme tiếng Việt (`e_ctx`). | [config.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/config.py), [scoring.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/models/scoring.py), [trainer.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/trainer.py), [05_eval_context_b.py](file:///home/antigravity/Susannot/viMemeRec/scripts/05_eval_context_b.py), [predict.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/inference/predict.py) |
-| **Hiệu chỉnh Trọng số OOF (Calibration)** | 2-pass grid `[0.0..1.0]`, tối ưu `all_r20 + 0.05 * all_mrr`. | 3-pass **uncapped grid `[0.0..4.0]`**, tối ưu **`seen_mask`-aware objective**: `0.85 * seen_r20 + 0.15 * all_r20 + 0.05 * seen_mrr`. | Gỡ trần `1.0` từng khóa kênh `c2c`; tập trung tối ưu trên nhóm meme có thể học/truy hồi (`seen_in_train`) thay vì bị nhiễu bởi ~53% mẫu OOF có GT unseen. | [calibrate.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/calibrate.py), [trainer.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/trainer.py) |
-| **Bảng Báo cáo Ablation** | `M1_dual_only` đọc từ `oof_stratified`; `M2_dual_pragmatic` khuyết 3 cột phân tầng. | Lưu riêng `oof_stratified_dual_only` và `oof_stratified_m2` trong `cv_summary.json` để bảng 6 tầng điền đầy đủ. | Đảm bảo so sánh công bằng `M1` vs `M2` vs `M3` trên mọi lát cắt (`Seen`, `Tail(1)`, `EmptyText`) cho báo cáo. | [trainer.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/training/trainer.py), [baselines.py](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/eval/baselines.py) |
+| **Hàm mất mát Pragmatic** | Soft Cross-Entropy không trọng số lớp; `pragmatic_loss_weight = 0.30`. | Thêm **smoothed inverse-frequency `class_weight`** (lũy thừa `0.50`, clip `[0.3, 4.0]`) tính độc lập trên từng `train_df`; tăng `pragmatic_loss_weight = 0.40`. | Ép mạng học các lớp ngữ dụng thiểu số (`stance`, `function`, `target`) thay vì dự đoán lớp đa số; bảo đảm zero leakage giữa các fold. | [default.yaml](../configs/default.yaml), [splits.py](../src/vimemerec/data/splits.py), [losses.py](../src/vimemerec/models/losses.py), [trainer.py](../src/vimemerec/training/trainer.py) |
+| **Cách tính điểm `s_prag`** | Dot-product trực tiếp giữa xác suất ngữ cảnh và hồ sơ meme: `sum(P(label\|ctx) * P(label\|meme))`. | Chuyển sang **PMI / Log-Lift** so với phân phối tiên nghiệm `prag_prior_*` của train fold: `sum(P(label\|ctx) * log(P(label\|meme) / prior(label)))`. | Loại bỏ thiên lệch chọn các meme mang nhãn đa số (`neutral`/`humor`), chỉ thưởng meme có độ liên kết đặc trưng cao hơn xác suất nền. | [splits.py](../src/vimemerec/data/splits.py), [scoring.py](../src/vimemerec/models/scoring.py) |
+| **Khử lệch Popularity Dual-Encoder** | `logit_adjust_tau = 0.0` (InfoNCE chuẩn toàn catalog). | Bật **`logit_adjust_tau = 0.50`** trong `full_catalog_multipos_infonce`. | Giảm áp lực cộng điểm phổ biến vào similarity cosine của Dual-Encoder khi train, giữ lại khả năng phân biệt ngữ cảnh cho meme đuôi dài (`Tail(1)`). | [default.yaml](../configs/default.yaml), [trainer.py](../src/vimemerec/training/trainer.py) |
+| **Tiêu chí Early Stopping** | Validation chỉ dùng `s_dual + w_prag * s_prag`. | Bổ sung `log_pop` (`pop = 0.40`) vào `val_score_mat` mỗi epoch. | Đồng bộ với chế độ `logit_adjust_tau = 0.50`: khi model học biểu diễn ngữ nghĩa không thiên lệch phổ biến, điểm suy luận cuối cùng cần tái kết hợp prior phổ biến để chọn checkpoint tốt nhất. | [trainer.py](../src/vimemerec/training/trainer.py) |
+| **Truy hồi Context-to-Context (`s_c2c`)** | Lấy trung bình top-3 similarity lớn nhất theo từng meme (`top_k = 3`). | Vectorized **Softmax-Weighted Top-K Neighbor Voting** trên `knn_neighbors = 100` hàng xóm gần nhất (`knn_temp = 0.07`, `log1p(votes * 10.0)`) + `0.15 * max_sim` tie-breaker qua `scatter_reduce_`, lọc chặt trùng `thread_id`. | Phản ánh đúng "đồng thuận đám đông" của những ngữ cảnh tương tự (meme xuất hiện dày đặc trong nhóm láng giềng gần nhất được cộng dồn phiếu có trọng số nhiệt độ). | [default.yaml](../configs/default.yaml), [scoring.py](../src/vimemerec/models/scoring.py), [baselines.py](../src/vimemerec/eval/baselines.py), [predict.py](../src/vimemerec/inference/predict.py) |
+| **Số kênh Hợp nhất Điểm (Score Fusion)** | **4 kênh**: `dual`, `prag`, `c2c` (frozen), `pop`. | **6 kênh**: bổ sung **`c2c_learned`** (vote trên vector ngữ cảnh `e_ctx` đã tinh chỉnh, lưu `train_e_ctx.npy` mỗi fold) và **`zeroshot`** (`Qwen3-VL + SigLIP2`). | Kết hợp cả không gian pretrained frozen (mạnh với meme hiếm/unseen) lẫn không gian đã fine-tune cho hội thoại meme tiếng Việt (`e_ctx`). | [config.py](../src/vimemerec/config.py), [scoring.py](../src/vimemerec/models/scoring.py), [trainer.py](../src/vimemerec/training/trainer.py), [05_eval_context_b.py](../scripts/05_eval_context_b.py), [predict.py](../src/vimemerec/inference/predict.py) |
+| **Hiệu chỉnh Trọng số OOF (Calibration)** | 2-pass grid `[0.0..1.0]`, tối ưu `all_r20 + 0.05 * all_mrr`. | 3-pass **uncapped grid `[0.0..4.0]`**, tối ưu **`seen_mask`-aware objective**: `0.85 * seen_r20 + 0.15 * all_r20 + 0.05 * seen_mrr`. | Gỡ trần `1.0` từng khóa kênh `c2c`; tập trung tối ưu trên nhóm meme có thể học/truy hồi (`seen_in_train`) thay vì bị nhiễu bởi ~53% mẫu OOF có GT unseen. | [calibrate.py](../src/vimemerec/training/calibrate.py), [trainer.py](../src/vimemerec/training/trainer.py) |
+| **Bảng Báo cáo Ablation** | `M1_dual_only` đọc từ `oof_stratified`; `M2_dual_pragmatic` khuyết 3 cột phân tầng. | Lưu riêng `oof_stratified_dual_only` và `oof_stratified_m2` trong `cv_summary.json` để bảng 6 tầng điền đầy đủ. | Đảm bảo so sánh công bằng `M1` vs `M2` vs `M3` trên mọi lát cắt (`Seen`, `Tail(1)`, `EmptyText`) cho báo cáo. | [trainer.py](../src/vimemerec/training/trainer.py), [baselines.py](../src/vimemerec/eval/baselines.py) |
 
 ---
 
-## 6. Bảng Theo dõi Đối chứng Kết quả: v1 vs v2
+## 6. Kết quả Thực nghiệm v2 (`814bb78` / Drive `ViMemeRec_Work/reports/`) & Đối chứng v1 vs v2
 
-> **Hướng dẫn cập nhật**: Sau khi chạy lại Bước 3–6 trên Colab cho commit `96efea6`, điền số liệu từ `ablation_summary.md`, `context_b_summary.md` và `error_analysis.md` vào cột **v2 (`96efea6`)** và **Chênh lệch (`Delta`)**.
+> Kết quả bên dưới được lấy trực tiếp từ các tệp báo cáo mới nhất trên Google Drive (`/content/drive/MyDrive/ViMemeRec_Work/reports/{ablation_summary.md, context_b_summary.md, error_analysis.md}` và `submissions/validation_report.json`) sau khi chạy hoàn tất **v2 (`96efea6`)** trên Colab `NVIDIA L4` (commit `814bb78`).
 
-### 6.1. So sánh hiệu năng tổng thể (`M3_full_system`)
+### 6.1. Bảng kết quả đầy đủ phiên bản v2 — 5-Fold CV & Clean `context_B`
 
-| Benchmark & Chỉ số | v1 (`47475d0`) | v2 (`96efea6`) | Chênh lệch (`Delta`) |
+#### A. 5-Fold Cross-Validation (`ablation_summary.md` — v2)
+
+| Model | Mô tả | R@1 | R@5 | R@10 | **R@20** | MRR@20 | NDCG@20 | Seen R@20 | Tail(1) R@20 | EmptyText R@20 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `B0_popularity` | Global train-fold popularity Top-20 | 0.0070 | 0.0317 | 0.0427 | **0.0602** | 0.0181 | 0.0274 | 0.1290 | 0.0000 | 0.0400 |
+| `B1_zeroshot_vl` | Zero-shot `Qwen/Qwen3-VL-Embedding-8B` + `SigLIP2` | 0.0063 | 0.0139 | 0.0178 | **0.0237** | 0.0099 | 0.0129 | 0.0158 | 0.0207 | 0.0232 |
+| `B2_c2c_knn` | Leave-one-thread-out Softmax-kNN Context-to-Context | 0.0069 | 0.0162 | 0.0217 | **0.0292** | 0.0115 | 0.0154 | 0.0624 | 0.0202 | 0.0218 |
+| `M1_dual_only` | Trained Dual-Encoder (5,903-way Logit-Adjusted InfoNCE only) | 0.0078 | 0.0239 | 0.0334 | **0.0460** | 0.0157 | 0.0224 | 0.0918 | 0.0125 | 0.0336 |
+| `M2_dual_pragmatic` | Dual-Encoder + Class-Balanced Pragmatic Head + PMI `s_prag` | 0.0072 | 0.0198 | 0.0279 | **0.0417** | 0.0138 | 0.0199 | 0.0746 | 0.0213 | 0.0383 |
+| `M3_full_system` | Full System (6-Channel Dual + PMI Prag + C2C + ZeroShot + Pop) | 0.0130 | 0.0397 | 0.0564 | **0.0797** | 0.0256 | 0.0375 | 0.1708 | 0.0082 | 0.0599 |
+
+#### B. Clean `context_B` (`context_b_summary.md` — v2, `196` queries)
+
+Trọng số calibration 6 kênh học được ở v2: `{'dual': 1.0, 'prag': 0.08, 'c2c': 0.27, 'c2c_learned': 0.27, 'zeroshot': 0.04, 'pop': 1.0}`.
+
+| Model | R@1 | R@5 | R@10 | **R@20** | MRR@20 | NDCG@20 | Seen R@20 | EmptyText R@20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `B0_popularity` | 0.0357 | 0.2602 | 0.3316 | **0.3724** | 0.1345 | 0.1907 | 0.3842 | 0.2985 |
+| `B1_zeroshot_vl` | 0.0051 | 0.0102 | 0.0102 | **0.0102** | 0.0077 | 0.0083 | 0.0105 | 0.0149 |
+| `B2_c2c_knn` | 0.0204 | 0.0663 | 0.0663 | **0.1122** | 0.0372 | 0.0535 | 0.1158 | 0.0299 |
+| `M1_dual_only` | 0.0153 | 0.0612 | 0.0969 | **0.1786** | 0.0414 | 0.0708 | 0.1842 | 0.1045 |
+| `M2_dual_pragmatic` | 0.0510 | 0.1735 | 0.2347 | **0.3265** | 0.1048 | 0.1535 | 0.3368 | 0.2090 |
+| `M3_full_system` | 0.0459 | 0.2857 | 0.3520 | **0.4133** | 0.1346 | 0.1986 | 0.4263 | 0.2985 |
+
+### 6.2. Bảng đối chứng trực tiếp v1 (`47475d0`) vs v2 (`814bb78`)
+
+| Benchmark & Chỉ số | v1 (`47475d0`) | v2 (`814bb78`) | Chênh lệch (`Delta`) |
 |---|---:|---:|---:|
-| **5-Fold CV — All R@20** | 0.0719 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **5-Fold CV — Seen R@20** | 0.1540 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **5-Fold CV — Tail(1) R@20** | 0.0022 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **5-Fold CV — EmptyText R@20** | 0.0548 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **5-Fold CV — MRR@20** | 0.0224 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **Clean `context_B` — All R@20** | 0.4133 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **Clean `context_B` — Seen R@20** | 0.4263 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **Clean `context_B` — EmptyText R@20** | 0.3134 | `[TBD - sau Colab v2]` | `[TBD]` |
-| **Clean `context_B` — MRR@20** | 0.1401 | `[TBD - sau Colab v2]` | `[TBD]` |
+| **5-Fold CV (`M3`) — All R@20** | 0.0719 (671 hits) | **0.0797 (744 hits)** | **`+0.0078` (`+10.8%` tương đối)** |
+| **5-Fold CV (`M3`) — R@1** | 0.0091 | **0.0130** | **`+0.0039` (`+42.9%` tương đối)** |
+| **5-Fold CV (`M3`) — Seen R@20** | 0.1540 | **0.1708** | **`+0.0168` (`+10.9%` tương đối)** |
+| **5-Fold CV (`M3`) — Tail(1) R@20** | 0.0022 | **0.0082** | **`+0.0060` (gấp `3.73x`)** |
+| **5-Fold CV (`M3`) — EmptyText R@20** | 0.0548 | **0.0599** | **`+0.0051` (`+9.3%` tương đối)** |
+| **5-Fold CV (`M3`) — MRR@20** | 0.0224 | **0.0256** | **`+0.0032` (`+14.3%` tương đối)** |
+| **5-Fold CV (`M3`) — NDCG@20** | 0.0333 | **0.0375** | **`+0.0042` (`+12.6%` tương đối)** |
+| **5-Fold CV (`B2_c2c_knn`) — All R@20** | 0.0140 | **0.0292** | **`+0.0152` (`+108.6%` tương đối)** |
+| **Clean `context_B` (`B2_c2c_knn`) — All R@20** | 0.0459 | **0.1122** | **`+0.0663` (`+144.4%` tương đối)** |
+| **Clean `context_B` (`M3`) — All R@20** | 0.4133 (81/196) | **0.4133 (81/196)** | `0.0000` (giữ đỉnh, `+4.09` điểm trên `B0`) |
+| **Clean `context_B` (`M3`) — Seen R@20** | 0.4263 | **0.4263** | `0.0000` |
+| **Clean `context_B` (`M3`) — EmptyText R@20** | 0.3134 | 0.2985 | `-0.0149` (chênh 1 mẫu / 67 mẫu) |
+| **Clean `context_B` (`M3`) — MRR@20** | 0.1401 | 0.1346 | `-0.0055` |
 
-### 6.2. So sánh Chẩn đoán Pragmatic Heads & Failure Taxonomy
+### 6.3. So sánh Chẩn đoán Pragmatic Heads, Popularity Bias & Độ đa dạng
 
-| Chỉ số chẩn đoán (OOF) | v1 (`47475d0`) | v2 (`96efea6`) | Chênh lệch (`Delta`) |
+| Chỉ số chẩn đoán (OOF / Dry-Run) | v1 (`47475d0`) | v2 (`814bb78`) | Chênh lệch (`Delta`) |
 |---|---:|---:|---:|
-| `target` Macro-F1 (Acc) | 0.1908 (0.8509) | `[TBD - sau Colab v2]` | `[TBD]` |
-| `stance` Macro-F1 (Acc) | 0.2004 (0.6273) | `[TBD - sau Colab v2]` | `[TBD]` |
-| `function` Macro-F1 (Acc) | 0.1049 (0.5901) | `[TBD - sau Colab v2]` | `[TBD]` |
-| `ctx_req` Macro-F1 (Acc) | 0.3041 (0.7639) | `[TBD - sau Colab v2]` | `[TBD]` |
-| Misses bị Global Top-20 đè Top-1 (%) | 97.1% (8,409 / 8,659) | `[TBD - sau Colab v2]` | `[TBD]` |
-| **Trọng số Fusion sau Calibrate** | `{'dual': 1.0, 'prag': 0.0, 'c2c': 1.0, 'pop': 0.5}` | `[TBD - sau Colab v2]` | — |
+| `target` Macro-F1 (Accuracy) | 0.1908 (0.8509) | **0.2706** (0.7943) | **`+0.0798` (`+41.8%`)** |
+| `stance` Macro-F1 (Accuracy) | 0.2004 (0.6273) | **0.2481** (0.5616) | **`+0.0477` (`+23.8%`)** |
+| `function` Macro-F1 (Accuracy) | 0.1049 (0.5901) | **0.1424** (0.5721) | **`+0.0375` (`+35.7%`)** |
+| `ctx_req` Macro-F1 (Accuracy) | 0.3041 (0.7639) | **0.3316** (0.7380) | **`+0.0275` (`+9.0%`)** |
+| Misses bị Global Top-20 đè Top-1 (%) | 97.1% (8,409 / 8,659) | **64.3% (5,523 / 8,586)** | **`-32.8 điểm %`** |
+| Exam-Day Dry-Run (`100` contexts) | `PASSED` (`93` unique memes) | **`PASSED` (`283` unique memes)** | **Độ đa dạng gấp `3.04x`** |
+| **Trọng số Fusion sau Calibrate** | `{'dual': 1.0, 'prag': 0.0, 'c2c': 1.0, 'pop': 0.5}` | `{'dual': 1.0, 'prag': 0.08, 'c2c': 0.27, 'c2c_learned': 0.27, 'zeroshot': 0.04, 'pop': 1.0}` | Cả **6/6 kênh** đều mang đóng góp dương |
 
 ---
 
 ## 7. Hướng dẫn Trả lời Vấn đáp (Oral Defense Q&A Guide)
 
-1. **Hội đồng: *"Tại sao 5-Fold CV Recall@20 chỉ đạt ~7.19% trong khi Clean `context_B` đạt 41.33%?"***
-   - **Trả lời**: Hai tập có phân bố độ phủ meme khác nhau hoàn toàn. Trong 5-Fold CV, `5,903` meme trải dài với phần đuôi rất dài nên **`51.9%`–`54.9%`** mẫu validation có GT meme chưa hề xuất hiện trong train fold (`unseen_0` chiếm `57.4%` tổng số miss). Trong khi đó, `context_B` đại diện cho nhóm meme phổ biến/được dùng lặp lại trong kho (`Seen_R@20` cũng chứng minh sự nhất quán: trên CV tăng từ `0.1290` ở `B0` lên `0.1540` ở `M3`, và trên Clean `context_B` tăng từ `0.3724` ở `B0` lên `0.4133` ở `M3`).
+1. **Hội đồng: *"Tại sao 5-Fold CV Recall@20 đạt 7.97% trong khi Clean `context_B` đạt 41.33%?"***
+   - **Trả lời**: Hai tập có phân bố độ phủ meme khác nhau hoàn toàn. Trong 5-Fold CV, `5,903` meme trải dài với phần đuôi rất dài nên **`51.9%`–`54.9%`** mẫu validation có GT meme chưa hề xuất hiện trong train fold (`unseen_0` chiếm `57.9%` tổng số miss ở v2). Trong khi đó, `context_B` đại diện cho nhóm meme được dùng lặp lại trong kho (`Seen_R@20` chứng minh mức tăng nhất quán vượt trội baseline ở cả hai benchmark: trên CV tăng từ `0.1290` ở `B0` lên **`0.1708`** ở `M3` v2 — tức `+32.4%` tương đối, và trên Clean `context_B` tăng từ `0.3724` ở `B0` lên **`0.4133`** ở `M3`).
 
 2. **Hội đồng: *"Làm sao chứng minh đánh giá `context_B` không bị rò rỉ dữ liệu dù trùng thread với `context_A`?"***
    - **Trả lời**: Script `01_preprocess.py` đối chiếu toàn bộ `thread_id` giữa `context_A` và `context_B`, phát hiện và **loại bỏ sạch `170` thread trùng (`911` occurrences)** khỏi tập train của benchmark `context_B` (giữ `8,419` clean occurrences). Đồng thời, `5-Fold CV` chia `GroupKFold` theo `thread_id` (0 trùng thread và 0 trùng `root_images_sha`), còn `context.reply`, `labels`, `meme_profiles`, `class_weight` và `prag_prior` đều tính độc lập bên trong từng train fold.
 
 3. **Hội đồng: *"Tại sao nhóm chọn Dual-Encoder một giai đoạn thay vì kiến trúc Two-Stage thêm LightGBM reranker?"***
-   - **Trả lời**: Hai lý do chính: (i) Số lượng meme ứng viên chỉ là `5,903` — hoàn toàn cho phép tính tích vô hướng (`matmul`) và Multi-Positive InfoNCE trực tiếp trên toàn catalog trong vài giây trên L4 GPU mà không cần tầng candidate generation tách rời; (ii) Trong bài toán ngày thi Stage 3 chỉ có 1 giờ, pipeline 1 tầng pure-PyTorch giảm thiểu độ trễ extract đặc trưng pairwise (`O(Q * 5903)`), tránh sai lệch phân phối train/serve và dễ ensemble trung bình xác suất 5 fold.
+   - **Trả lời**: Hai lý do chính: (i) Số lượng meme ứng viên chỉ là `5,903` — hoàn toàn cho phép tính tích vô hướng (`matmul`) và Multi-Positive InfoNCE trực tiếp trên toàn catalog trong vài giây trên L4 GPU mà không cần tầng candidate generation tách rời; (ii) Trong bài toán ngày thi Stage 3 chỉ có 1 giờ, pipeline 1 tầng pure-PyTorch giảm thiểu độ trễ extract đặc trưng pairwise (`O(Q * 5903)`), tránh sai lệch phân phối train/serve và dễ ensemble trung bình 5 fold.
 
 4. **Hội đồng: *"Tại sao ở phiên bản v1 nhánh Pragmatic nhận trọng số `0.0`, và v2 đã khắc phục như thế nào?"***
-   - **Trả lời**: Ở v1, mất cân bằng nhãn làm Soft CE thông thường đẩy 4 Pragmatic Heads về lớp đa số (ví dụ `function` đạt Accuracy `0.5901` nhưng Macro-F1 chỉ `0.1049`), đồng thời `s_prag` dùng dot-product thô cộng dồn với tần suất nền nên không bổ sung thông tin mới cho `dual + pop`. Ở v2, nhóm áp dụng smoothed inverse-frequency `class_weight` vào loss (fit riêng trên mỗi train fold) và đổi công thức chấm điểm sang **PMI / Log-Lift** so với phân phối nền `prag_prior_*`.
+   - **Trả lời**: Ở v1, mất cân bằng nhãn làm Soft CE thông thường đẩy 4 Pragmatic Heads về lớp đa số (ví dụ `function` đạt Accuracy `0.5901` nhưng Macro-F1 chỉ `0.1049`), đồng thời `s_prag` dùng dot-product thô nên calibration gán **`w_prag = 0.0`**. Ở v2, nhóm áp dụng smoothed inverse-frequency `class_weight` (fit riêng trên mỗi train fold) và đổi công thức chấm điểm sang **PMI / Log-Lift** so với phân phối nền `prag_prior_*`. Kết quả thực nghiệm chứng minh hiệu quả rõ rệt: **Macro-F1 tăng đồng loạt ở cả 4 chiều (`+9.0%` đến `+41.8%`)** (`target: 0.1908 -> 0.2706`, `stance: 0.2004 -> 0.2481`, `function: 0.1049 -> 0.1424`, `ctx_req: 0.3041 -> 0.3316`), và calibration đã kích hoạt **`w_prag = 0.08`**.
 
-5. **Hội đồng: *"Nhóm xử lý hiện tượng Popularity Bias (`97.1%` ca trượt bị Top-20 đè) ra sao?"***
-   - **Trả lời**: Kết hợp 3 cơ chế trong v2: (i) Bật `logit_adjust_tau = 0.50` trong InfoNCE để tách biểu diễn ngữ cảnh khỏi prior tần suất lúc học; (ii) Bổ sung bỏ phiếu hàng xóm mềm **`s_c2c`** & **`s_c2c_learned`** (`knn_neighbors=100`, `knn_temp=0.07`) cùng kênh **`s_zeroshot`** (vốn giữ `Tail(1) R@20` ở mức `0.0207–0.0278` trong khi `M1` chỉ là `0.0011`); (iii) Hiệu chỉnh OOF 6 kênh không giới hạn trần `[0.0..4.0]` với mục tiêu ưu tiên `seen_mask`.
+5. **Hội đồng: *"Nhóm xử lý hiện tượng Popularity Bias (`97.1%` ca trượt bị Top-20 đè ở v1) ra sao?"***
+   - **Trả lời**: Kết hợp 3 cơ chế trong v2: (i) Bật `logit_adjust_tau = 0.50` trong InfoNCE để tách biểu diễn ngữ cảnh khỏi prior tần suất lúc học; (ii) Bổ sung bỏ phiếu hàng xóm mềm **`s_c2c`** & **`s_c2c_learned`** (`knn_neighbors=100`, `knn_temp=0.07` — giúp `B2_c2c_knn` tăng **gấp `2.09x`** trên CV và **gấp `2.44x`** trên `context_B`) cùng kênh **`s_zeroshot`**; (iii) Hiệu chỉnh OOF 6 kênh không giới hạn trần `[0.0..4.0]` với mục tiêu ưu tiên `seen_mask`. Nhờ vậy tỷ lệ ca trượt bị Top-20 head chiếm Top-1 **giảm mạnh từ `97.1%` xuống `64.3%` (`-32.8 điểm %`)**, `Tail(1) R@20` tăng **gấp `3.73x`** (`0.0022 -> 0.0082`), và tập dry-run 100 contexts đề xuất **`283` meme duy nhất** thay vì `93` meme (**gấp `3.04x`** độ đa dạng).
 
 6. **Hội đồng: *"Sự cố kỹ thuật thực tế đáng chú ý nhất khi chạy dữ liệu thật là gì?"***
-   - **Trả lời**: Một số ảnh meme/ngữ cảnh trong dữ liệu thô có kích thước cực nhỏ hoặc dẹt tới tỷ lệ `225:1`, gây lỗi `ValueError` bên trong `smart_resize` của `Qwen2-VL/Qwen3-VL` (`< 200`). Nhóm đã giải quyết không làm méo ảnh bằng padding nền trắng căn giữa (`min_size=64`, `max_aspect_ratio=20.0`) trong [`load_rgb_image`](file:///home/antigravity/Susannot/viMemeRec/src/vimemerec/features/image_utils.py) kết hợp cơ chế cache/resume theo `SHA-256` trên Drive, bảo đảm an toàn tuyệt đối cho cả quá trình train và 1 giờ suy luận ngày thi.
+   - **Trả lời**: Một số ảnh meme/ngữ cảnh trong dữ liệu thô có kích thước cực nhỏ hoặc dẹt tới tỷ lệ `225:1`, gây lỗi `ValueError` bên trong `smart_resize` của `Qwen2-VL/Qwen3-VL` (`< 200`). Nhóm đã giải quyết không làm méo ảnh bằng padding nền trắng căn giữa (`min_size=64`, `max_aspect_ratio=20.0`) trong [`load_rgb_image`](../src/vimemerec/features/image_utils.py) kết hợp cơ chế cache/resume theo `SHA-256` trên Drive, bảo đảm an toàn tuyệt đối cho cả quá trình train và 1 giờ suy luận ngày thi.
+
+7. **Hội đồng: *"Tại sao trên v2, `M1_dual_only` giảm khi đứng một mình (`0.0460` CV / `0.1786` `context_B`) nhưng `M3_full_system` lại vượt trội (`0.0797` CV / `0.4133` `context_B`)?"***
+   - **Trả lời**: Đây chính là hiệu ứng chủ đích của **`logit_adjust_tau = 0.50`**: hàm mất mát trừ đi `tau * log_prior` khi train nên vector cosine `s_dual` thuần túy không còn ghi nhớ tần suất phổ biến của meme (`Tail(1) R@20` của `M1` tăng **gấp `11.4x`** từ `0.0011` lên `0.0125`), vì vậy khi chấm điểm `M1` đứng một mình (không kèm `log_pop`) sẽ đánh giá thấp nhóm meme head trên `context_B`. Khi ghép thêm tín hiệu PMI ngữ dụng (`M2` trên `context_B` nhảy vọt `+14.79` điểm lên `0.3265`) và tái hợp nhất đủ 6 kênh (`dual + prag + c2c + c2c_learned + zeroshot + pop`), `M3_full_system` vừa đạt **Recall@20 cao nhất** (`0.0797` CV, `0.4133` `context_B`), **R@1 tăng `+42.9%`**, vừa tránh suy thoái gợi ý lặp lại top meme head (`283` vs `93` unique memes).
+

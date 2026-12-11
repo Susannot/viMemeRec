@@ -1,0 +1,67 @@
+seed: 42
+n_folds: 5
+
+paths:
+  context_a_path: "/content/drive/MyDrive/ViMemeData/context_A.zip"
+  context_b_path: "/content/drive/MyDrive/ViMemeData/context_B_reviewer_batch_055.zip"
+  work_dir: "/content/drive/MyDrive/ViMemeRec_Work"
+  processed_dir: "${work_dir}/processed"
+  cache_dir: "${work_dir}/cache"
+  checkpoints_dir: "${work_dir}/checkpoints"
+  reports_dir: "${work_dir}/reports"
+  submissions_dir: "${work_dir}/submissions"
+
+features:
+  # Switch to "Qwen/Qwen3-VL-Embedding-2B" (with vl_mrl_dim: 1536 or 2048) for 2B scaling ablation or T4 fallback
+  vl_model: "Qwen/Qwen3-VL-Embedding-8B"
+  vl_mrl_dim: 2048
+  vl_max_image_size: 384
+  vl_context_prompt: "Represent this social media post or comment image for Vietnamese meme reply retrieval."
+  vl_meme_prompt: "Represent this reaction meme image, including any text or expression, for conversation reply matching."
+  vl_batch_size: null # null = auto-select based on GPU VRAM (e.g., 16 on A100, 4 on L4, 2 on T4 for 8B)
+  vl_checkpoint_every: 500
+  siglip_model: "google/siglip2-so400m-patch14-384"
+  siglip_batch_size: 64
+  siglip_checkpoint_every: 1000
+  text_model: "BAAI/bge-m3"
+  text_batch_size: 128
+  use_optional_ocr: false
+  optional_ocr_backend: "qwen25vl"
+
+model:
+  embed_dim: 512
+  num_heads: 4
+  dropout: 0.25
+  reply_dropout: 0.30
+  temperature_init: 0.07
+  temperature_min: 0.03
+  temperature_max: 0.20
+  use_pragmatic_head: true
+  use_reply_centroid: true
+
+training:
+  epochs: 35
+  batch_size: 256
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_epochs: 3
+  grad_clip: 1.0
+  early_stopping_patience: 8
+  pragmatic_loss_weight: 0.30
+  ctx_req_loss_scale: 0.50
+  logit_adjust_tau: 0.0
+  dirichlet_alpha: 2.0
+  num_workers: 2
+
+scoring:
+  c2c_top_k: 3
+  default_weights:
+    dual: 1.0
+    prag: 0.25
+    c2c: 0.35
+    pop: 0.20
+  calibrate_on_oof: true
+  top_k: 20
+
+submission:
+  include_media_prefix: false

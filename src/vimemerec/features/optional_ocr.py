@@ -9,7 +9,6 @@ Usage:
 
 from __future__ import annotations
 
-import gc
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -17,6 +16,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import torch
 from tqdm import tqdm
 
+from vimemerec.features.cache import (
+    dedup_media_items,
+    from_pretrained_with_dtype,
+    release_gpu_memory,
+)
 from vimemerec.features.image_utils import load_rgb_image, select_torch_dtype_and_device
 from vimemerec.utils.io import ensure_dir
 from vimemerec.utils.logging import get_logger
@@ -51,16 +55,7 @@ def extract_optional_ocr(
     out_path = ensure_dir(cache_dir) / f"optional_ocr_{backend}.jsonl"
     existing = load_optional_ocr_cache(out_path)
 
-    unique_items: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-    for it in items:
-        s = str(it["sha256"])
-        if s not in seen:
-            seen.add(s)
-            unique_items.append(it)
-    if limit is not None and limit > 0:
-        unique_items = unique_items[:limit]
-
+    unique_items = dedup_media_items(items, limit=limit)
     pending = [it for it in unique_items if str(it["sha256"]) not in existing]
     logger.info("[OptionalOCR:%s] cached=%d, pending=%d", backend, len(existing), len(pending))
     if not pending:
@@ -96,10 +91,7 @@ def extract_optional_ocr(
 
     device, dtype = select_torch_dtype_and_device()
     processor = AutoProcessor.from_pretrained(model_name)
-    try:
-        model = AutoModelForImageTextToText.from_pretrained(model_name, dtype=dtype).to(device)
-    except TypeError:
-        model = AutoModelForImageTextToText.from_pretrained(model_name, torch_dtype=dtype).to(device)
+    model = from_pretrained_with_dtype(AutoModelForImageTextToText, model_name, dtype).to(device)
     model.eval()
 
     prompt = (
@@ -132,8 +124,6 @@ def extract_optional_ocr(
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     finally:
         del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_gpu_memory()
 
     return out_path

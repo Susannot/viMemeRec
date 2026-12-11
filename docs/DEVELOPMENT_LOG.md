@@ -39,6 +39,8 @@ Khi chạy tiền xử lý chuẩn hóa trên toàn bộ tập `context_A.zip` v
 | `96efea6` | 2026-12-11 03:42 | Nâng cấp mô hình **v2** dựa trên 4 nút thắt thực nghiệm từ `47475d0` (giữ nguyên toàn bộ cache `.npy` trên Drive). | `configs/default.yaml`, `splits.py`, `losses.py`, `scoring.py`, `calibrate.py`, `trainer.py`, `baselines.py`, `predict.py`, `05_eval_context_b.py` |
 | `1d6d2b9` | 2026-12-11 03:46 | Tạo nhật ký phát triển (v1->v2) & Oral Defense Q&A; cập nhật số liệu thực tế & kiến trúc v2 trong `README.md`. | [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md), [README.md](../README.md) |
 | `814bb78` | 2026-12-11 03:57 | Hoàn tất chạy thực nghiệm **v2** trên Colab **NVIDIA L4** (Steps 3–6), ghi báo cáo mới lên Drive (`ViMemeRec_Work/reports/`) và Exam-Day dry-run `PASSED` (`283` unique memes). | [01_extract_and_train.ipynb](../notebooks/01_extract_and_train.ipynb) + Drive `reports/` |
+| `3003ab1` | 2026-12-11 04:01 | Cập nhật toàn bộ kết quả thực nghiệm v2, bảng đối chứng v1 vs v2 và Q7 Oral Defense vào `DEVELOPMENT_LOG.md`. | [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) |
+| `refactor` | 2026-12-11 04:18 | Tái cấu trúc mã nguồn cho gọn & đồng nhất (gom `features/cache.py`, `models/encoding.py`, `eval/context_b.py`, loại bỏ tham số thừa v1 `c2c_top_k`/`num_workers`, đồng bộ `build_thread_id`, làm sạch notebook 01 còn 12 cell) — giữ nguyên 100% cache, checkpoints và logic toán học v2. | [cache.py](../src/vimemerec/features/cache.py), [encoding.py](../src/vimemerec/models/encoding.py), [context_b.py](../src/vimemerec/eval/context_b.py), [01_extract_and_train.ipynb](../notebooks/01_extract_and_train.ipynb) |
 
 ---
 

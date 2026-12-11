@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,6 +19,7 @@ from vimemerec.data.schemas import (
     STANCE_TO_IDX,
     TARGET_LABELS,
     TARGET_TO_IDX,
+    build_thread_id,
     normalize_ext,
     normalize_text,
 )
@@ -53,12 +53,6 @@ def _parse_confidence(raw: Any) -> float:
         return max(1.0, min(3.0, val))
     except (TypeError, ValueError):
         return 1.0
-
-
-def _build_thread_id(root_text: str, root_img_sha: str) -> str:
-    if root_img_sha:
-        return f"img:{root_img_sha}"
-    return f"txt:{sha256_text(root_text)}"
 
 
 def _build_context_key(
@@ -222,7 +216,7 @@ def preprocess_dataset(
                     "a_id": a_ids[0],
                     "all_a_ids": a_ids,
                     "n_annotations": len(items),
-                    "thread_id": _build_thread_id(root_txt, root_sha),
+                    "thread_id": build_thread_id(root_txt, root_sha),
                     "context_key": ctx_key,
                     "root_text": root_txt,
                     "root_img_sha": root_sha,
@@ -333,7 +327,7 @@ def preprocess_dataset(
                     {
                         "b_idx": idx,
                         "query_id": qid,
-                        "thread_id": _build_thread_id(root_txt, root_sha),
+                        "thread_id": build_thread_id(root_txt, root_sha),
                         "context_key": _build_context_key(root_txt, root_sha, parent_txt, parent_sha),
                         "root_text": root_txt,
                         "root_img_sha": root_sha,

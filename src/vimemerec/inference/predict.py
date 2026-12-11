@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import zipfile
 from pathlib import Path
@@ -10,12 +11,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from vimemerec.config import ViMemeConfig
 from vimemerec.data.dataset import (
-    EmbeddingStore,
     ViMemeDataset,
     build_catalog_tensors,
     collate_vimeme_batch,
@@ -24,15 +23,18 @@ from vimemerec.data.schemas import (
     FUNCTION_LABELS,
     STANCE_LABELS,
     TARGET_LABELS,
+    build_thread_id,
     normalize_text,
 )
 from vimemerec.data.splits import load_meme_profiles
-from vimemerec.features.extract_siglip2 import extract_siglip2_embeddings, siglip_cache_paths
-from vimemerec.features.extract_text import extract_text_embeddings, text_cache_paths
-from vimemerec.features.extract_vl import _vl_cache_paths, extract_vl_embeddings
+from vimemerec.features.cache import load_embedding_stores
+from vimemerec.features.extract_siglip2 import extract_siglip2_embeddings
+from vimemerec.features.extract_text import extract_text_embeddings
+from vimemerec.features.extract_vl import extract_vl_embeddings
 from vimemerec.features.image_utils import select_torch_dtype_and_device
 from vimemerec.inference.validator import validate_submission_zip
 from vimemerec.models.dual_encoder import PragmaticDualEncoder
+from vimemerec.models.encoding import move_batch_to_device, predict_dual_and_prag
 from vimemerec.models.scoring import (
     compute_c2c_scores,
     compute_frozen_context_vectors,
@@ -101,8 +103,6 @@ def _extract_raw_rows(test_path: Path) -> Tuple[List[Dict[str, Any]], Optional[M
             data = json.loads(reader.read_text(cand))
             rows = data if isinstance(data, list) else data.get("contexts", data.get("data", []))
         else:
-            import io
-
             rows = pd.read_csv(io.StringIO(reader.read_text(cand))).to_dict(orient="records")
         return rows, reader
 
@@ -166,7 +166,7 @@ def load_test_contexts(test_path: str | Path) -> Tuple[pd.DataFrame, List[Dict[s
 
         r_sha = _hash_first_img(r_imgs)
         p_sha = _hash_first_img(p_imgs)
-        tid = f"img:{r_sha}" if r_sha else f"txt:{hash(root_txt)}"
+        tid = build_thread_id(root_txt, r_sha)
 
         records.append(
             {
@@ -248,19 +248,11 @@ def predict_submission(
             test_reader.close()
 
     # 2. Load cached stores
-    vl_ctx_npy, vl_ctx_idx = _vl_cache_paths(
-        cdir, cfg.features.vl_model, "context", cfg.features.vl_mrl_dim
-    )
-    vl_meme_npy, vl_meme_idx = _vl_cache_paths(
-        cdir, cfg.features.vl_model, "meme", cfg.features.vl_mrl_dim
-    )
-    sig_npy, sig_idx = siglip_cache_paths(cdir, cfg.features.siglip_model)
-    txt_npy, txt_idx = text_cache_paths(cdir, cfg.features.text_model)
-
-    vl_ctx_store = EmbeddingStore(vl_ctx_npy, vl_ctx_idx, default_dim=cfg.features.vl_mrl_dim)
-    vl_meme_store = EmbeddingStore(vl_meme_npy, vl_meme_idx, default_dim=cfg.features.vl_mrl_dim)
-    siglip_store = EmbeddingStore(sig_npy, sig_idx, default_dim=1152)
-    text_store = EmbeddingStore(txt_npy, txt_idx, default_dim=1024)
+    stores = load_embedding_stores(cfg)
+    vl_ctx_store = stores["vl_ctx"]
+    vl_meme_store = stores["vl_meme"]
+    siglip_store = stores["siglip"]
+    text_store = stores["text"]
 
     # 3. Discover fold checkpoints and fusion weights
     fold_dirs = sorted(p for p in vdir.glob("fold_*") if (p / "best_model.pt").exists())
@@ -315,40 +307,22 @@ def predict_submission(
         ckpt = torch.load(fdir / "best_model.pt", map_location=device, weights_only=False)
         model = PragmaticDualEncoder(**ckpt["model_kwargs"]).to(device)
         model.load_state_dict(ckpt["model_state_dict"])
-        model.eval()
 
         meme_profiles = load_meme_profiles(fdir / "meme_profiles.npz")
-        catalog_tensors = {
-            k: v.to(device)
-            for k, v in build_catalog_tensors(
-                catalog_df, vl_meme_store, siglip_store, meme_profiles
-            ).items()
-        }
+        catalog_tensors = move_batch_to_device(
+            build_catalog_tensors(catalog_df, vl_meme_store, siglip_store, meme_profiles),
+            device,
+        )
 
-        fold_s_dual_chunks: List[np.ndarray] = []
-        fold_e_ctx_chunks: List[np.ndarray] = []
-        fold_prag: Dict[str, List[np.ndarray]] = {"target": [], "stance": [], "function": [], "ctx_req": []}
-        has_prag = model.context_encoder.use_pragmatic_head
-
-        with torch.inference_mode():
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                e_meme = model.encode_all_memes(catalog_tensors)
-            for batch in test_loader:
-                b_dev = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    ctx_out = model.encode_context(b_dev)
-                e_ctx = ctx_out["e_ctx"].float()
-                s_dual_b = torch.matmul(e_ctx, e_meme.float().t()).cpu().numpy()
-                fold_s_dual_chunks.append(s_dual_b)
-                fold_e_ctx_chunks.append(e_ctx.cpu().numpy())
-                if has_prag and ctx_out["pragmatic_logits"] is not None:
-                    for key, lg in ctx_out["pragmatic_logits"].items():
-                        fold_prag[key].append(F.softmax(lg.float(), dim=-1).cpu().numpy())
-
-        s_dual = np.concatenate(fold_s_dual_chunks, axis=0).astype(np.float32)
-        test_e_ctx = np.concatenate(fold_e_ctx_chunks, axis=0).astype(np.float32)
-        if has_prag:
-            p_dict = {k: np.concatenate(v, axis=0).astype(np.float32) for k, v in fold_prag.items()}
+        s_dual, p_dict, test_e_ctx = predict_dual_and_prag(
+            model,
+            test_loader,
+            catalog_tensors,
+            device=device,
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+        )
+        if p_dict is not None:
             s_prag = compute_pragmatic_scores(p_dict, meme_profiles)
             for k, arr in p_dict.items():
                 ensemble_prag_probs[k] = ensemble_prag_probs.get(k, np.zeros_like(arr)) + arr / float(len(fold_dirs))
@@ -369,7 +343,6 @@ def predict_submission(
                 train_thread_ids=train_tids_fold,
                 train_meme_ids=train_mids_fold,
                 n_memes=n_memes,
-                top_k=cfg.scoring.c2c_top_k,
                 knn_neighbors=cfg.scoring.c2c_knn_neighbors,
                 knn_temp=cfg.scoring.c2c_knn_temp,
             )
@@ -388,7 +361,6 @@ def predict_submission(
                     train_thread_ids=train_tids_fold,
                     train_meme_ids=train_mids_fold,
                     n_memes=n_memes,
-                    top_k=cfg.scoring.c2c_top_k,
                     knn_neighbors=cfg.scoring.c2c_knn_neighbors,
                     knn_temp=cfg.scoring.c2c_knn_temp,
                 )

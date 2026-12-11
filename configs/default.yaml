@@ -52,10 +52,8 @@ training:
   ctx_req_loss_scale: 0.50
   logit_adjust_tau: 0.50
   dirichlet_alpha: 2.0
-  num_workers: 2
 
 scoring:
-  c2c_top_k: 3
   c2c_knn_neighbors: 100
   c2c_knn_temp: 0.07
   default_weights:

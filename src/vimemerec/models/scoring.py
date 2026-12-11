@@ -99,7 +99,6 @@ def compute_c2c_scores(
     train_thread_ids: Sequence[str],
     train_meme_ids: np.ndarray,
     n_memes: int,
-    top_k: int = 3,
     knn_neighbors: int = 100,
     knn_temp: float = 0.07,
     max_sim_weight: float = 0.15,
@@ -111,7 +110,6 @@ def compute_c2c_scores(
     aggregates softmax(sim / knn_temp) probability mass per meme_id (compressed via log1p),
     and adds a gentle dense per-meme max-similarity tie-breaker so tail memes keep smooth ordering.
     """
-    del top_k  # retained in signature for backward compatibility
     n_q = len(query_ctx_vecs)
     n_tr = len(train_ctx_vecs)
     if n_q == 0 or n_tr == 0:
@@ -173,30 +171,22 @@ def compute_pragmatic_scores(
     meme_profiles: Dict[str, np.ndarray],
 ) -> np.ndarray:
     """Compute PMI / log-lift pragmatic compatibility [N_q, N_memes] across Target, Stance, Function."""
-    if (
-        "prag_prior_target" in meme_profiles
-        and "prag_prior_stance" in meme_profiles
-        and "prag_prior_function" in meme_profiles
-    ):
-        eps = 1e-4
-        lift_t = np.log(
-            (meme_profiles["prag_target"] + eps) / (meme_profiles["prag_prior_target"][None, :] + eps)
-        )
-        lift_s = np.log(
-            (meme_profiles["prag_stance"] + eps) / (meme_profiles["prag_prior_stance"][None, :] + eps)
-        )
-        lift_f = np.log(
-            (meme_profiles["prag_function"] + eps) / (meme_profiles["prag_prior_function"][None, :] + eps)
-        )
-        s_t = prag_probs["target"] @ lift_t.T
-        s_s = prag_probs["stance"] @ lift_s.T
-        s_f = prag_probs["function"] @ lift_f.T
-        return ((s_t + s_s + s_f) / 3.0).astype(np.float32)
+    dims = ("target", "stance", "function")
+    has_priors = all(f"prag_prior_{d}" in meme_profiles for d in dims)
+    eps = 1e-4
 
-    s_t = prag_probs["target"] @ meme_profiles["prag_target"].T
-    s_s = prag_probs["stance"] @ meme_profiles["prag_stance"].T
-    s_f = prag_probs["function"] @ meme_profiles["prag_function"].T
-    return ((s_t + s_s + s_f) / 3.0).astype(np.float32)
+    acc: Optional[np.ndarray] = None
+    for dim in dims:
+        prof = meme_profiles[f"prag_{dim}"]
+        if has_priors:
+            prior = meme_profiles[f"prag_prior_{dim}"][None, :]
+            mat = np.log((prof + eps) / (prior + eps))
+        else:
+            mat = prof
+        term = prag_probs[dim] @ mat.T
+        acc = term if acc is None else (acc + term)
+    assert acc is not None
+    return (acc / float(len(dims))).astype(np.float32)
 
 
 def zscore_per_query(mat: np.ndarray) -> np.ndarray:
@@ -216,25 +206,27 @@ def fuse_scores(
     weights: Dict[str, float],
     s_c2c_learned: Optional[np.ndarray] = None,
     s_zeroshot: Optional[np.ndarray] = None,
+    z_pop: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Combine normalized scoring channels into final ranking score matrix [N_q, N_memes]."""
     total = float(weights.get("dual", 1.0)) * zscore_per_query(s_dual)
-    w_prag = float(weights.get("prag", 0.0))
-    if s_prag is not None and w_prag != 0.0:
-        total = total + w_prag * zscore_per_query(s_prag)
-    w_c2c = float(weights.get("c2c", 0.0))
-    if s_c2c is not None and w_c2c != 0.0:
-        total = total + w_c2c * zscore_per_query(s_c2c)
-    w_c2c_l = float(weights.get("c2c_learned", 0.0))
-    if s_c2c_learned is not None and w_c2c_l != 0.0:
-        total = total + w_c2c_l * zscore_per_query(s_c2c_learned)
-    w_zs = float(weights.get("zeroshot", 0.0))
-    if s_zeroshot is not None and w_zs != 0.0:
-        total = total + w_zs * zscore_per_query(s_zeroshot)
+    for key, scores in (
+        ("prag", s_prag),
+        ("c2c", s_c2c),
+        ("c2c_learned", s_c2c_learned),
+        ("zeroshot", s_zeroshot),
+    ):
+        w = float(weights.get(key, 0.0))
+        if scores is not None and w != 0.0:
+            total = total + w * zscore_per_query(scores)
+
     w_pop = float(weights.get("pop", 0.0))
-    if log_pop is not None and w_pop != 0.0:
-        pop_mat = np.broadcast_to(log_pop[None, :], total.shape)
-        total = total + w_pop * zscore_per_query(pop_mat)
+    if w_pop != 0.0:
+        if z_pop is not None:
+            total = total + w_pop * z_pop
+        elif log_pop is not None:
+            pop_mat = np.broadcast_to(log_pop[None, :], total.shape)
+            total = total + w_pop * zscore_per_query(pop_mat)
     return total.astype(np.float32)
 
 

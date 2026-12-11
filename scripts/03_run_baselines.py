@@ -10,7 +10,7 @@ import pandas as pd
 
 from vimemerec.config import load_config
 from vimemerec.eval.baselines import export_ablation_ladder, run_cv_baselines
-from vimemerec.training.trainer import load_embedding_stores
+from vimemerec.features.cache import load_embedding_stores
 
 
 def main() -> None:

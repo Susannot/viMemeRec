@@ -71,12 +71,10 @@ class TrainingConfig:
     ctx_req_loss_scale: float = 0.50
     logit_adjust_tau: float = 0.50
     dirichlet_alpha: float = 2.0
-    num_workers: int = 2
 
 
 @dataclass
 class ScoringConfig:
-    c2c_top_k: int = 3
     c2c_knn_neighbors: int = 100
     c2c_knn_temp: float = 0.07
     default_weights: Dict[str, float] = field(
@@ -118,7 +116,6 @@ class ViMemeConfig:
             "model": vars(self.model).copy(),
             "training": vars(self.training).copy(),
             "scoring": {
-                "c2c_top_k": self.scoring.c2c_top_k,
                 "c2c_knn_neighbors": self.scoring.c2c_knn_neighbors,
                 "c2c_knn_temp": self.scoring.c2c_knn_temp,
                 "default_weights": dict(self.scoring.default_weights),

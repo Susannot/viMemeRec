@@ -7,6 +7,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from vimemerec.utils.io import sha256_text
+
 TARGET_LABELS: List[str] = [
     "entity_in_context",
     "post_author",
@@ -68,6 +70,13 @@ def normalize_ext(ext: str) -> str:
     if lower == ".jpeg":
         return ".jpg"
     return lower if lower in EXT_TO_IDX else ".jpg"
+
+
+def build_thread_id(root_text: str, root_img_sha: str) -> str:
+    """Build deterministic thread identifier from root image SHA-256 or root text SHA-256."""
+    if root_img_sha:
+        return f"img:{root_img_sha}"
+    return f"txt:{sha256_text(root_text)}"
 
 
 @dataclass

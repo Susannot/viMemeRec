@@ -11,7 +11,8 @@ import pandas as pd
 from vimemerec.config import load_config
 from vimemerec.eval.baselines import export_ablation_ladder
 from vimemerec.eval.error_analysis import generate_error_analysis
-from vimemerec.training.trainer import load_embedding_stores, train_cv
+from vimemerec.features.cache import load_embedding_stores
+from vimemerec.training.trainer import train_cv
 
 
 def main() -> None:

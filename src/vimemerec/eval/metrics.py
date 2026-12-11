@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-from typing import Any, Dict, Iterable, Sequence
+from typing import Dict, Sequence
 
 import numpy as np
 import pandas as pd
@@ -57,6 +56,31 @@ def _get_gt_meme_ids(df: pd.DataFrame) -> np.ndarray:
     raise KeyError("Expected 'meme_id' or 'gt_meme_id' column in validation dataframe.")
 
 
+def evaluate_stratified_from_freqs(
+    top_k_meme_ids: np.ndarray,
+    df: pd.DataFrame,
+    gt_freqs: np.ndarray,
+) -> Dict[str, Dict[str, float]]:
+    """Compute overall and stratified metrics using per-row train-fold GT meme frequencies."""
+    gt_ids = _get_gt_meme_ids(df)
+    has_root_txt = df["has_root_text"].to_numpy(dtype=bool)
+    has_parent_txt = df["has_parent_text"].to_numpy(dtype=bool)
+    empty_text = (~has_root_txt) & (~has_parent_txt)
+    with_text = ~empty_text
+
+    slices = {
+        "all": np.ones(len(df), dtype=bool),
+        "seen_in_train": gt_freqs >= 1,
+        "head_ge10": gt_freqs >= 10,
+        "mid_2_to_9": (gt_freqs >= 2) & (gt_freqs <= 9),
+        "tail_1": gt_freqs == 1,
+        "unseen_0": gt_freqs == 0,
+        "empty_text": empty_text,
+        "with_text": with_text,
+    }
+    return {name: evaluate_rankings(top_k_meme_ids[mask], gt_ids[mask]) for name, mask in slices.items()}
+
+
 def evaluate_stratified(
     top_k_meme_ids: np.ndarray,
     val_df: pd.DataFrame,
@@ -68,24 +92,4 @@ def evaluate_stratified(
         [int(train_thread_freq[mid]) if 0 <= mid < len(train_thread_freq) else 0 for mid in gt_ids],
         dtype=np.int32,
     )
-
-    has_root_txt = val_df["has_root_text"].to_numpy(dtype=bool)
-    has_parent_txt = val_df["has_parent_text"].to_numpy(dtype=bool)
-    empty_text = (~has_root_txt) & (~has_parent_txt)
-    with_text = ~empty_text
-
-    slices = {
-        "all": np.ones(len(val_df), dtype=bool),
-        "seen_in_train": gt_freqs >= 1,
-        "head_ge10": gt_freqs >= 10,
-        "mid_2_to_9": (gt_freqs >= 2) & (gt_freqs <= 9),
-        "tail_1": gt_freqs == 1,
-        "unseen_0": gt_freqs == 0,
-        "empty_text": empty_text,
-        "with_text": with_text,
-    }
-
-    results: Dict[str, Dict[str, float]] = {}
-    for name, mask in slices.items():
-        results[name] = evaluate_rankings(top_k_meme_ids[mask], gt_ids[mask])
-    return results
+    return evaluate_stratified_from_freqs(top_k_meme_ids, val_df, gt_freqs)

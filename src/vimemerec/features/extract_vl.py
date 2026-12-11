@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -10,46 +9,26 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from vimemerec.config import model_slug
+from vimemerec.features.cache import (
+    dedup_media_items,
+    from_pretrained_with_dtype,
+    load_embedding_cache,
+    release_gpu_memory,
+    save_embedding_cache_atomic,
+    vl_cache_paths,
+)
 from vimemerec.features.image_utils import (
     get_gpu_vram_gb,
     load_rgb_image,
     recommended_vl_batch_size,
     select_torch_dtype_and_device,
 )
-from vimemerec.utils.io import ensure_dir, load_json, save_json
 from vimemerec.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-
-def _vl_cache_paths(
-    cache_dir: str | Path,
-    model_name: str,
-    role_tag: str,
-    mrl_dim: int,
-) -> Tuple[Path, Path]:
-    slug = model_slug(model_name)
-    stem = f"vl_{slug}_{role_tag}_d{mrl_dim}"
-    cdir = Path(cache_dir)
-    return cdir / f"{stem}.npy", cdir / f"{stem}_index.json"
-
-
-def _load_existing_cache(npy_path: Path, idx_path: Path) -> Tuple[Optional[np.ndarray], Dict[str, int]]:
-    if npy_path.exists() and idx_path.exists():
-        vecs = np.load(npy_path)
-        idx = {str(k): int(v) for k, v in load_json(idx_path).items()}
-        if len(idx) == len(vecs):
-            return vecs, idx
-    return None, {}
-
-
-def _save_cache_atomic(npy_path: Path, idx_path: Path, vecs: np.ndarray, idx: Dict[str, int]) -> None:
-    ensure_dir(npy_path.parent)
-    tmp_npy = npy_path.with_suffix(".tmp.npy")
-    np.save(tmp_npy, vecs.astype(np.float16))
-    tmp_npy.replace(npy_path)
-    save_json(idx, idx_path)
+# Backward-compatible alias for external callers
+_vl_cache_paths = vl_cache_paths
 
 
 def _l2_normalize_truncate(arr: np.ndarray, mrl_dim: int) -> np.ndarray:
@@ -80,11 +59,10 @@ def _load_vl_backend(model_name: str, device: str, dtype: Any, mrl_dim: int):
             )
         except TypeError:
             # Older transformers/sentence-transformers uses torch_dtype or lacks truncate_dim
-            model_kwargs_legacy = {"torch_dtype": dtype}
             try:
                 st_model = SentenceTransformer(
                     model_name,
-                    model_kwargs=model_kwargs_legacy,
+                    model_kwargs={"torch_dtype": dtype},
                     **kwargs,
                 )
             except Exception:
@@ -105,18 +83,12 @@ def _load_vl_backend(model_name: str, device: str, dtype: Any, mrl_dim: int):
     model_cls = getattr(transformers, "AutoModelForMultimodalLM", None)
     if model_cls is None:
         model_cls = getattr(transformers, "AutoModelForImageTextToText", transformers.AutoModel)
-    try:
-        model = model_cls.from_pretrained(
-            model_name,
-            dtype=dtype,
-            trust_remote_code=True,
-        ).to(device)
-    except TypeError:
-        model = model_cls.from_pretrained(
-            model_name,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        ).to(device)
+    model = from_pretrained_with_dtype(
+        model_cls,
+        model_name,
+        dtype,
+        trust_remote_code=True,
+    ).to(device)
     model.eval()
     logger.info("Loaded %s via transformers fallback (%s)", model_name, model_cls.__name__)
     return ("transformers", (processor, model))
@@ -128,38 +100,35 @@ def _encode_batch_st(
     prompt: str,
     mrl_dim: int,
 ) -> np.ndarray:
-    try:
-        vecs = st_model.encode(
-            pil_batch,
-            prompt=prompt,
-            batch_size=len(pil_batch),
-            normalize_embeddings=False,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
-    except Exception:
-        # Structured multimodal dict fallback for SentenceTransformer v5.4+
-        structured = [{"image": img, "text": prompt} for img in pil_batch]
-        try:
-            vecs = st_model.encode(
-                structured,
-                batch_size=len(pil_batch),
-                normalize_embeddings=False,
-                convert_to_numpy=True,
-                show_progress_bar=False,
-            )
-        except Exception:
-            msgs = [
+    strategies: List[Tuple[Any, Dict[str, Any]]] = [
+        (pil_batch, {"prompt": prompt}),
+        ([{"image": img, "text": prompt} for img in pil_batch], {}),
+        (
+            [
                 [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
                 for img in pil_batch
-            ]
+            ],
+            {},
+        ),
+    ]
+    last_err: Optional[Exception] = None
+    vecs: Any = None
+    for inputs, extra_kwargs in strategies:
+        try:
             vecs = st_model.encode(
-                msgs,
+                inputs,
                 batch_size=len(pil_batch),
                 normalize_embeddings=False,
                 convert_to_numpy=True,
                 show_progress_bar=False,
+                **extra_kwargs,
             )
+            break
+        except Exception as err:
+            last_err = err
+    if vecs is None:
+        assert last_err is not None
+        raise last_err
     return _l2_normalize_truncate(np.asarray(vecs), mrl_dim)
 
 
@@ -220,21 +189,10 @@ def extract_vl_embeddings(
     limit: Optional[int] = None,
 ) -> Tuple[Path, Path]:
     """Extract and atomically cache VLM embeddings keyed by item['sha256']."""
-    npy_path, idx_path = _vl_cache_paths(cache_dir, model_name, role_tag, mrl_dim)
-    existing_vecs, key_to_idx = _load_existing_cache(npy_path, idx_path)
+    npy_path, idx_path = vl_cache_paths(cache_dir, model_name, role_tag, mrl_dim)
+    existing_vecs, key_to_idx = load_embedding_cache(npy_path, idx_path)
 
-    # Deduplicate input items by sha256 while preserving deterministic order
-    unique_items: List[Dict[str, Any]] = []
-    seen_shas: set[str] = set()
-    for it in items:
-        s = str(it["sha256"])
-        if s not in seen_shas:
-            seen_shas.add(s)
-            unique_items.append(it)
-
-    if limit is not None and limit > 0:
-        unique_items = unique_items[:limit]
-
+    unique_items = dedup_media_items(items, limit=limit)
     pending = [it for it in unique_items if str(it["sha256"]) not in key_to_idx]
     logger.info(
         "[VL:%s] total=%d, cached=%d, pending=%d (model=%s, mrl_dim=%d)",
@@ -286,18 +244,16 @@ def extract_vl_embeddings(
 
             if new_since_ckpt >= checkpoint_every:
                 merged = np.concatenate(chunks, axis=0)
-                _save_cache_atomic(npy_path, idx_path, merged, key_to_idx)
+                save_embedding_cache_atomic(npy_path, idx_path, merged, key_to_idx)
                 chunks = [merged]
                 new_since_ckpt = 0
 
         if new_since_ckpt > 0 or not npy_path.exists():
             merged = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, mrl_dim), dtype=np.float16)
-            _save_cache_atomic(npy_path, idx_path, merged, key_to_idx)
+            save_embedding_cache_atomic(npy_path, idx_path, merged, key_to_idx)
     finally:
         del backend_obj
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_gpu_memory()
 
     logger.info("[VL:%s] Finished caching %d embeddings -> %s", role_tag, len(key_to_idx), npy_path)
     return npy_path, idx_path

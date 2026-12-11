@@ -11,7 +11,7 @@ import pandas as pd
 from vimemerec.config import ViMemeConfig
 from vimemerec.data.dataset import EmbeddingStore
 from vimemerec.data.splits import fit_meme_profiles
-from vimemerec.eval.metrics import evaluate_rankings, evaluate_stratified
+from vimemerec.eval.metrics import evaluate_stratified_from_freqs
 from vimemerec.models.scoring import (
     compute_c2c_scores,
     compute_frozen_context_vectors,
@@ -85,16 +85,15 @@ def run_cv_baselines(
             train_thread_ids=[all_threads[i] for i in tr_idx],
             train_meme_ids=all_mids[tr_idx],
             n_memes=n_memes,
-            top_k=cfg.scoring.c2c_top_k,
             knn_neighbors=cfg.scoring.c2c_knn_neighbors,
             knn_temp=cfg.scoring.c2c_knn_temp,
         )
         top20_b2[va_idx] = rank_topk_dedup(s_c2c, catalog_df, k=cfg.scoring.top_k)
 
     results = {
-        "B0_popularity": _summarize_oof("B0_popularity", top20_b0, occ_df, oof_train_freq),
-        "B1_zeroshot_vl": _summarize_oof("B1_zeroshot_vl", top20_b1, occ_df, oof_train_freq),
-        "B2_c2c_knn": _summarize_oof("B2_c2c_knn", top20_b2, occ_df, oof_train_freq),
+        "B0_popularity": evaluate_stratified_from_freqs(top20_b0, occ_df, oof_train_freq),
+        "B1_zeroshot_vl": evaluate_stratified_from_freqs(top20_b1, occ_df, oof_train_freq),
+        "B2_c2c_knn": evaluate_stratified_from_freqs(top20_b2, occ_df, oof_train_freq),
     }
 
     rdir = ensure_dir(cfg.paths.reports_dir)
@@ -112,28 +111,6 @@ def run_cv_baselines(
             v["empty_text"]["recall@20"],
         )
     return results
-
-
-def _summarize_oof(
-    name: str,
-    top20_ids: np.ndarray,
-    occ_df: pd.DataFrame,
-    oof_train_freq: np.ndarray,
-) -> Dict[str, Dict[str, float]]:
-    gt_ids = occ_df["meme_id"].to_numpy(dtype=np.int64)
-    has_root_txt = occ_df["has_root_text"].to_numpy(dtype=bool)
-    has_parent_txt = occ_df["has_parent_text"].to_numpy(dtype=bool)
-    empty_text = (~has_root_txt) & (~has_parent_txt)
-    slices = {
-        "all": np.ones(len(occ_df), dtype=bool),
-        "seen_in_train": oof_train_freq >= 1,
-        "head_ge10": oof_train_freq >= 10,
-        "mid_2_to_9": (oof_train_freq >= 2) & (oof_train_freq <= 9),
-        "tail_1": oof_train_freq == 1,
-        "empty_text": empty_text,
-        "with_text": ~empty_text,
-    }
-    return {s: evaluate_rankings(top20_ids[m], gt_ids[m]) for s, m in slices.items()}
 
 
 def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:

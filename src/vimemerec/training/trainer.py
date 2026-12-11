@@ -9,24 +9,29 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from vimemerec.config import ViMemeConfig, model_slug
+from vimemerec.config import ViMemeConfig
 from vimemerec.data.dataset import (
     EmbeddingStore,
     ViMemeDataset,
     build_catalog_tensors,
-    build_context_tensors_from_df,
     collate_vimeme_batch,
 )
 from vimemerec.data.splits import fit_meme_profiles, save_meme_profiles
-from vimemerec.eval.metrics import evaluate_rankings, evaluate_stratified
-from vimemerec.features.extract_siglip2 import siglip_cache_paths
-from vimemerec.features.extract_text import text_cache_paths
-from vimemerec.features.extract_vl import _vl_cache_paths
+from vimemerec.eval.metrics import (
+    evaluate_rankings,
+    evaluate_stratified,
+    evaluate_stratified_from_freqs,
+)
+from vimemerec.features.cache import load_embedding_stores
 from vimemerec.features.image_utils import select_torch_dtype_and_device
 from vimemerec.models.dual_encoder import PragmaticDualEncoder
+from vimemerec.models.encoding import (
+    encode_contexts,
+    move_batch_to_device,
+    predict_dual_and_prag,
+)
 from vimemerec.models.losses import full_catalog_multipos_infonce, pragmatic_soft_ce_loss
 from vimemerec.models.scoring import (
     compute_c2c_scores,
@@ -42,103 +47,6 @@ from vimemerec.utils.io import ensure_dir, save_json, seed_everything
 from vimemerec.utils.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-def load_embedding_stores(cfg: ViMemeConfig) -> Dict[str, EmbeddingStore]:
-    """Load cached VL (context & meme), SigLIP2, and BGE-M3 embedding stores."""
-    cdir = Path(cfg.paths.cache_dir)
-    vl_ctx_npy, vl_ctx_idx = _vl_cache_paths(
-        cdir, cfg.features.vl_model, "context", cfg.features.vl_mrl_dim
-    )
-    vl_meme_npy, vl_meme_idx = _vl_cache_paths(
-        cdir, cfg.features.vl_model, "meme", cfg.features.vl_mrl_dim
-    )
-    sig_npy, sig_idx = siglip_cache_paths(cdir, cfg.features.siglip_model)
-    txt_npy, txt_idx = text_cache_paths(cdir, cfg.features.text_model)
-
-    vl_ctx = EmbeddingStore(vl_ctx_npy, vl_ctx_idx, default_dim=cfg.features.vl_mrl_dim)
-    vl_meme = EmbeddingStore(vl_meme_npy, vl_meme_idx, default_dim=cfg.features.vl_mrl_dim)
-    siglip = EmbeddingStore(sig_npy, sig_idx, default_dim=1152)
-    text = EmbeddingStore(txt_npy, txt_idx, default_dim=1024)
-
-    for name, st in [("vl_ctx", vl_ctx), ("vl_meme", vl_meme), ("siglip", siglip), ("text", text)]:
-        if st.dim <= 0 or len(st.key_to_idx) == 0:
-            raise FileNotFoundError(
-                f"Missing or empty embedding cache '{name}' at {st.npy_path}. "
-                "Run scripts/02_extract_features.py first."
-            )
-    return {"vl_ctx": vl_ctx, "vl_meme": vl_meme, "siglip": siglip, "text": text}
-
-
-def _to_device_dict(d: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
-    return {
-        k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
-        for k, v in d.items()
-    }
-
-
-def _predict_dual_and_prag(
-    model: PragmaticDualEncoder,
-    val_loader: DataLoader,
-    catalog_tensors_dev: Dict[str, torch.Tensor],
-    device: torch.device,
-    amp_dtype: torch.dtype,
-    use_amp: bool,
-) -> Tuple[np.ndarray, Optional[Dict[str, np.ndarray]], np.ndarray]:
-    model.eval()
-    all_s_dual: List[np.ndarray] = []
-    all_e_ctx: List[np.ndarray] = []
-    prag_lists: Dict[str, List[np.ndarray]] = {
-        "target": [],
-        "stance": [],
-        "function": [],
-        "ctx_req": [],
-    }
-    has_prag = model.context_encoder.use_pragmatic_head
-
-    with torch.inference_mode():
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            e_meme = model.encode_all_memes(catalog_tensors_dev)
-        for batch in val_loader:
-            batch_dev = _to_device_dict(batch, device)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                ctx_out = model.encode_context(batch_dev)
-            e_ctx = ctx_out["e_ctx"].float()
-            s_dual = torch.matmul(e_ctx, e_meme.float().t()).cpu().numpy()
-            all_s_dual.append(s_dual)
-            all_e_ctx.append(e_ctx.cpu().numpy())
-
-            if has_prag and ctx_out["pragmatic_logits"] is not None:
-                for key, logits_t in ctx_out["pragmatic_logits"].items():
-                    probs = F.softmax(logits_t.float(), dim=-1).cpu().numpy()
-                    prag_lists[key].append(probs)
-
-    s_dual_mat = np.concatenate(all_s_dual, axis=0).astype(np.float32)
-    e_ctx_mat = np.concatenate(all_e_ctx, axis=0).astype(np.float32)
-    prag_probs = (
-        {k: np.concatenate(v, axis=0).astype(np.float32) for k, v in prag_lists.items()}
-        if has_prag
-        else None
-    )
-    return s_dual_mat, prag_probs, e_ctx_mat
-
-
-def _encode_contexts_only(
-    model: PragmaticDualEncoder,
-    loader: DataLoader,
-    device: torch.device,
-    amp_dtype: torch.dtype,
-    use_amp: bool,
-) -> np.ndarray:
-    model.eval()
-    all_e_ctx: List[np.ndarray] = []
-    with torch.inference_mode():
-        for batch in loader:
-            batch_dev = _to_device_dict(batch, device)
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                ctx_out = model.encode_context(batch_dev)
-            all_e_ctx.append(ctx_out["e_ctx"].float().cpu().numpy())
-    return np.concatenate(all_e_ctx, axis=0).astype(np.float32)
 
 
 def train_single_fold(
@@ -225,22 +133,23 @@ def train_single_fold(
     use_scaler = use_amp and (amp_dtype == torch.float16)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    model = PragmaticDualEncoder(
-        vl_dim=stores["vl_ctx"].dim,
-        siglip_dim=stores["siglip"].dim,
-        text_dim=stores["text"].dim,
-        embed_dim=cfg.model.embed_dim,
-        num_heads=cfg.model.num_heads,
-        dropout=cfg.model.dropout,
-        reply_dropout=cfg.model.reply_dropout,
-        temperature_init=cfg.model.temperature_init,
-        temperature_min=cfg.model.temperature_min,
-        temperature_max=cfg.model.temperature_max,
-        use_pragmatic_head=use_prag,
-        use_reply_centroid=cfg.model.use_reply_centroid,
-    ).to(device)
+    model_kwargs: Dict[str, Any] = {
+        "vl_dim": stores["vl_ctx"].dim,
+        "siglip_dim": stores["siglip"].dim,
+        "text_dim": stores["text"].dim,
+        "embed_dim": cfg.model.embed_dim,
+        "num_heads": cfg.model.num_heads,
+        "dropout": cfg.model.dropout,
+        "reply_dropout": cfg.model.reply_dropout,
+        "temperature_init": cfg.model.temperature_init,
+        "temperature_min": cfg.model.temperature_min,
+        "temperature_max": cfg.model.temperature_max,
+        "use_pragmatic_head": use_prag,
+        "use_reply_centroid": cfg.model.use_reply_centroid,
+    }
+    model = PragmaticDualEncoder(**model_kwargs).to(device)
 
-    catalog_tensors_dev = _to_device_dict(catalog_tensors_cpu, device)
+    catalog_tensors_dev = move_batch_to_device(catalog_tensors_cpu, device)
     log_meme_priors = torch.from_numpy(meme_profiles["log_prior"]).to(device)
     class_weights_dev = {
         key: torch.from_numpy(meme_profiles[f"class_weight_{key}"]).to(device=device, dtype=torch.float32)
@@ -277,7 +186,7 @@ def train_single_fold(
         n_steps = 0
 
         for batch in train_loader:
-            batch_dev = _to_device_dict(batch, device)
+            batch_dev = move_batch_to_device(batch, device)
             optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -316,7 +225,7 @@ def train_single_fold(
         scheduler.step()
 
         # Validation evaluation
-        s_dual_val, prag_probs_val, _ = _predict_dual_and_prag(
+        s_dual_val, prag_probs_val, _ = predict_dual_and_prag(
             model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
         )
         s_prag_val = (
@@ -347,20 +256,7 @@ def train_single_fold(
             torch.save(
                 {
                     "model_state_dict": model.state_dict(),
-                    "model_kwargs": {
-                        "vl_dim": stores["vl_ctx"].dim,
-                        "siglip_dim": stores["siglip"].dim,
-                        "text_dim": stores["text"].dim,
-                        "embed_dim": cfg.model.embed_dim,
-                        "num_heads": cfg.model.num_heads,
-                        "dropout": cfg.model.dropout,
-                        "reply_dropout": cfg.model.reply_dropout,
-                        "temperature_init": cfg.model.temperature_init,
-                        "temperature_min": cfg.model.temperature_min,
-                        "temperature_max": cfg.model.temperature_max,
-                        "use_pragmatic_head": use_prag,
-                        "use_reply_centroid": cfg.model.use_reply_centroid,
-                    },
+                    "model_kwargs": model_kwargs,
                     "best_epoch": best_epoch,
                     "val_recall@20": val_m["recall@20"],
                     "val_mrr@20": val_m["mrr@20"],
@@ -388,10 +284,10 @@ def train_single_fold(
     # Load best checkpoint and extract full OOF score components
     best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(best_ckpt["model_state_dict"])
-    s_dual_best, prag_probs_best, val_e_ctx = _predict_dual_and_prag(
+    s_dual_best, prag_probs_best, val_e_ctx = predict_dual_and_prag(
         model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
     )
-    train_e_ctx = _encode_contexts_only(
+    train_e_ctx = encode_contexts(
         model, train_eval_loader, device=device, amp_dtype=amp_dtype, use_amp=use_amp
     )
     np.save(out_dir / "train_e_ctx.npy", train_e_ctx.astype(np.float16))
@@ -419,7 +315,6 @@ def train_single_fold(
             train_thread_ids=train_tids,
             train_meme_ids=train_mids,
             n_memes=len(catalog_df),
-            top_k=cfg.scoring.c2c_top_k,
             knn_neighbors=cfg.scoring.c2c_knn_neighbors,
             knn_temp=cfg.scoring.c2c_knn_temp,
         )
@@ -430,7 +325,6 @@ def train_single_fold(
             train_thread_ids=train_tids,
             train_meme_ids=train_mids,
             n_memes=len(catalog_df),
-            top_k=cfg.scoring.c2c_top_k,
             knn_neighbors=cfg.scoring.c2c_knn_neighbors,
             knn_temp=cfg.scoring.c2c_knn_temp,
         )
@@ -577,7 +471,7 @@ def train_cv(
 
     # Evaluate M1 (dual only), M2 (dual + pragmatic), M3 (default & calibrated)
     top20_dual = rank_topk_dedup(oof_s_dual, catalog_df, k=cfg.scoring.top_k)
-    oof_stratified_dual_only = _evaluate_oof_stratified(top20_dual, occ_df, oof_train_freq)
+    oof_stratified_dual_only = evaluate_stratified_from_freqs(top20_dual, occ_df, oof_train_freq)
     oof_metrics_dual = oof_stratified_dual_only["all"]
 
     w_m2 = {"dual": 1.0, "prag": float(cfg.scoring.default_weights.get("prag", 0.25)) if use_prag else 0.0}
@@ -586,7 +480,7 @@ def train_cv(
         catalog_df,
         k=cfg.scoring.top_k,
     )
-    oof_stratified_m2 = _evaluate_oof_stratified(top20_m2, occ_df, oof_train_freq)
+    oof_stratified_m2 = evaluate_stratified_from_freqs(top20_m2, occ_df, oof_train_freq)
     oof_metrics_m2 = oof_stratified_m2["all"]
 
     seen_mask = oof_train_freq >= 1
@@ -623,14 +517,12 @@ def train_cv(
         weights=calibrated_w,
         s_c2c_learned=oof_s_c2c_learned,
         s_zeroshot=oof_s_zeroshot,
+        z_pop=oof_z_pop,
     )
-    pop_w = float(calibrated_w.get("pop", 0.0))
-    if pop_w != 0.0:
-        fused_oof = fused_oof + pop_w * oof_z_pop
     top20_full = rank_topk_dedup(fused_oof, catalog_df, k=cfg.scoring.top_k)
 
     # Stratified evaluation using per-query train-fold frequency
-    oof_stratified = _evaluate_oof_stratified(top20_full, occ_df, oof_train_freq)
+    oof_stratified = evaluate_stratified_from_freqs(top20_full, occ_df, oof_train_freq)
 
     cv_summary = {
         "variant": variant_name,
@@ -669,25 +561,3 @@ def train_cv(
         oof_stratified["empty_text"]["recall@20"],
     )
     return cv_summary
-
-
-def _evaluate_oof_stratified(
-    top20_ids: np.ndarray,
-    occ_df: pd.DataFrame,
-    oof_train_freq: np.ndarray,
-) -> Dict[str, Dict[str, float]]:
-    gt_ids = occ_df["meme_id"].to_numpy(dtype=np.int64)
-    has_root_txt = occ_df["has_root_text"].to_numpy(dtype=bool)
-    has_parent_txt = occ_df["has_parent_text"].to_numpy(dtype=bool)
-    empty_text = (~has_root_txt) & (~has_parent_txt)
-    slices = {
-        "all": np.ones(len(occ_df), dtype=bool),
-        "seen_in_train": oof_train_freq >= 1,
-        "head_ge10": oof_train_freq >= 10,
-        "mid_2_to_9": (oof_train_freq >= 2) & (oof_train_freq <= 9),
-        "tail_1": oof_train_freq == 1,
-        "unseen_0": oof_train_freq == 0,
-        "empty_text": empty_text,
-        "with_text": ~empty_text,
-    }
-    return {name: evaluate_rankings(top20_ids[m], gt_ids[m]) for name, m in slices.items()}

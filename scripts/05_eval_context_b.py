@@ -62,7 +62,11 @@ def main() -> None:
 
     # Fit profiles strictly on clean_train_df
     profiles = fit_meme_profiles(
-        clean_train_df, catalog_df, stores["text"], dirichlet_alpha=cfg.training.dirichlet_alpha
+        clean_train_df,
+        catalog_df,
+        stores["text"],
+        dirichlet_alpha=cfg.training.dirichlet_alpha,
+        class_weight_power=cfg.training.pragmatic_class_weight_power,
     )
     tr_freq = profiles["thread_freq"]
 
@@ -115,6 +119,8 @@ def main() -> None:
         train_meme_ids=clean_train_df["meme_id"].to_numpy(dtype=np.int64),
         n_memes=n_memes,
         top_k=cfg.scoring.c2c_top_k,
+        knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+        knn_temp=cfg.scoring.c2c_knn_temp,
     )
     _record("B2_c2c_knn", "Leave-one-thread-out C2C kNN on clean A", rank_topk_dedup(s_c2c, catalog_df, cfg.scoring.top_k))
 
@@ -156,12 +162,25 @@ def main() -> None:
     )
     _record("M2_dual_pragmatic", "Dual-Encoder + Pragmatic Head trained on clean A", rank_topk_dedup(s_m2, catalog_df, cfg.scoring.top_k))
 
+    s_c2c_learned = compute_c2c_scores(
+        query_ctx_vecs=res_m3["val_e_ctx"],
+        query_thread_ids=val_b_df["thread_id"].astype(str).tolist(),
+        train_ctx_vecs=res_m3["train_e_ctx"],
+        train_thread_ids=clean_train_df["thread_id"].astype(str).tolist(),
+        train_meme_ids=clean_train_df["meme_id"].to_numpy(dtype=np.int64),
+        n_memes=n_memes,
+        top_k=cfg.scoring.c2c_top_k,
+        knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+        knn_temp=cfg.scoring.c2c_knn_temp,
+    )
     s_m3 = fuse_scores(
         res_m3["s_dual"],
         res_m3["s_prag"],
         s_c2c,
         profiles["log_pop"],
         weights,
+        s_c2c_learned=s_c2c_learned,
+        s_zeroshot=s_b1,
     )
     _record("M3_full_system", "Full System (with CV calibrated weights)", rank_topk_dedup(s_m3, catalog_df, cfg.scoring.top_k))
 

@@ -32,6 +32,7 @@ from vimemerec.models.scoring import (
     compute_c2c_scores,
     compute_frozen_context_vectors,
     compute_pragmatic_scores,
+    compute_zeroshot_vl_scores,
     fuse_scores,
     rank_topk_dedup,
     zscore_per_query,
@@ -83,9 +84,10 @@ def _predict_dual_and_prag(
     device: torch.device,
     amp_dtype: torch.dtype,
     use_amp: bool,
-) -> Tuple[np.ndarray, Optional[Dict[str, np.ndarray]]]:
+) -> Tuple[np.ndarray, Optional[Dict[str, np.ndarray]], np.ndarray]:
     model.eval()
     all_s_dual: List[np.ndarray] = []
+    all_e_ctx: List[np.ndarray] = []
     prag_lists: Dict[str, List[np.ndarray]] = {
         "target": [],
         "stance": [],
@@ -104,6 +106,7 @@ def _predict_dual_and_prag(
             e_ctx = ctx_out["e_ctx"].float()
             s_dual = torch.matmul(e_ctx, e_meme.float().t()).cpu().numpy()
             all_s_dual.append(s_dual)
+            all_e_ctx.append(e_ctx.cpu().numpy())
 
             if has_prag and ctx_out["pragmatic_logits"] is not None:
                 for key, logits_t in ctx_out["pragmatic_logits"].items():
@@ -111,12 +114,31 @@ def _predict_dual_and_prag(
                     prag_lists[key].append(probs)
 
     s_dual_mat = np.concatenate(all_s_dual, axis=0).astype(np.float32)
+    e_ctx_mat = np.concatenate(all_e_ctx, axis=0).astype(np.float32)
     prag_probs = (
         {k: np.concatenate(v, axis=0).astype(np.float32) for k, v in prag_lists.items()}
         if has_prag
         else None
     )
-    return s_dual_mat, prag_probs
+    return s_dual_mat, prag_probs, e_ctx_mat
+
+
+def _encode_contexts_only(
+    model: PragmaticDualEncoder,
+    loader: DataLoader,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> np.ndarray:
+    model.eval()
+    all_e_ctx: List[np.ndarray] = []
+    with torch.inference_mode():
+        for batch in loader:
+            batch_dev = _to_device_dict(batch, device)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                ctx_out = model.encode_context(batch_dev)
+            all_e_ctx.append(ctx_out["e_ctx"].float().cpu().numpy())
+    return np.concatenate(all_e_ctx, axis=0).astype(np.float32)
 
 
 def train_single_fold(
@@ -146,6 +168,7 @@ def train_single_fold(
         catalog_df=catalog_df,
         text_store=stores["text"],
         dirichlet_alpha=cfg.training.dirichlet_alpha,
+        class_weight_power=cfg.training.pragmatic_class_weight_power,
     )
     save_meme_profiles(meme_profiles, out_dir / "meme_profiles.npz")
 
@@ -175,6 +198,14 @@ def train_single_fold(
         train_ds,
         batch_size=cfg.training.batch_size,
         shuffle=True,
+        drop_last=False,
+        num_workers=0,
+        collate_fn=collate_vimeme_batch,
+    )
+    train_eval_loader = DataLoader(
+        train_ds,
+        batch_size=max(256, cfg.training.batch_size),
+        shuffle=False,
         drop_last=False,
         num_workers=0,
         collate_fn=collate_vimeme_batch,
@@ -211,6 +242,11 @@ def train_single_fold(
 
     catalog_tensors_dev = _to_device_dict(catalog_tensors_cpu, device)
     log_meme_priors = torch.from_numpy(meme_profiles["log_prior"]).to(device)
+    class_weights_dev = {
+        key: torch.from_numpy(meme_profiles[f"class_weight_{key}"]).to(device=device, dtype=torch.float32)
+        for key in ("target", "stance", "function", "ctx_req")
+        if f"class_weight_{key}" in meme_profiles
+    }
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -259,6 +295,7 @@ def train_single_fold(
                         out["pragmatic_logits"],
                         batch_dev,
                         ctx_req_scale=cfg.training.ctx_req_loss_scale,
+                        class_weights=class_weights_dev,
                     )
                     loss = loss + float(cfg.training.pragmatic_loss_weight) * loss_prag
 
@@ -279,7 +316,7 @@ def train_single_fold(
         scheduler.step()
 
         # Validation evaluation
-        s_dual_val, prag_probs_val = _predict_dual_and_prag(
+        s_dual_val, prag_probs_val, _ = _predict_dual_and_prag(
             model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
         )
         s_prag_val = (
@@ -291,10 +328,11 @@ def train_single_fold(
             s_dual=s_dual_val,
             s_prag=s_prag_val,
             s_c2c=None,
-            log_pop=None,
+            log_pop=meme_profiles["log_pop"],
             weights={
                 "dual": 1.0,
                 "prag": cfg.scoring.default_weights.get("prag", 0.25) if use_prag else 0.0,
+                "pop": cfg.scoring.default_weights.get("pop", 0.40),
             },
         )
         top20_val = rank_topk_dedup(val_score_mat, catalog_df, k=cfg.scoring.top_k)
@@ -350,9 +388,14 @@ def train_single_fold(
     # Load best checkpoint and extract full OOF score components
     best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(best_ckpt["model_state_dict"])
-    s_dual_best, prag_probs_best = _predict_dual_and_prag(
+    s_dual_best, prag_probs_best, val_e_ctx = _predict_dual_and_prag(
         model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
     )
+    train_e_ctx = _encode_contexts_only(
+        model, train_eval_loader, device=device, amp_dtype=amp_dtype, use_amp=use_amp
+    )
+    np.save(out_dir / "train_e_ctx.npy", train_e_ctx.astype(np.float16))
+
     s_prag_best = (
         compute_pragmatic_scores(prag_probs_best, meme_profiles)
         if (use_prag and prag_probs_best is not None)
@@ -366,17 +409,38 @@ def train_single_fold(
         val_ctx_vecs = compute_frozen_context_vectors(
             val_df, stores["vl_ctx"], stores["siglip"], stores["text"]
         )
+        train_tids = train_df["thread_id"].astype(str).tolist()
+        val_tids = val_df["thread_id"].astype(str).tolist()
+        train_mids = train_df["meme_id"].to_numpy(dtype=np.int64)
         s_c2c_best = compute_c2c_scores(
             query_ctx_vecs=val_ctx_vecs,
-            query_thread_ids=val_df["thread_id"].astype(str).tolist(),
+            query_thread_ids=val_tids,
             train_ctx_vecs=train_ctx_vecs,
-            train_thread_ids=train_df["thread_id"].astype(str).tolist(),
-            train_meme_ids=train_df["meme_id"].to_numpy(dtype=np.int64),
+            train_thread_ids=train_tids,
+            train_meme_ids=train_mids,
             n_memes=len(catalog_df),
             top_k=cfg.scoring.c2c_top_k,
+            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+            knn_temp=cfg.scoring.c2c_knn_temp,
+        )
+        s_c2c_learned_best = compute_c2c_scores(
+            query_ctx_vecs=val_e_ctx,
+            query_thread_ids=val_tids,
+            train_ctx_vecs=train_e_ctx,
+            train_thread_ids=train_tids,
+            train_meme_ids=train_mids,
+            n_memes=len(catalog_df),
+            top_k=cfg.scoring.c2c_top_k,
+            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+            knn_temp=cfg.scoring.c2c_knn_temp,
+        )
+        s_zeroshot_best = compute_zeroshot_vl_scores(
+            val_df, catalog_df, stores["vl_ctx"], stores["vl_meme"], stores["siglip"]
         )
     else:
         s_c2c_best = np.zeros_like(s_dual_best)
+        s_c2c_learned_best = np.zeros_like(s_dual_best)
+        s_zeroshot_best = np.zeros_like(s_dual_best)
 
     # Save pre-zscored fold-local popularity row vector for leak-free OOF calibration
     pop_row = zscore_per_query(meme_profiles["log_pop"][None, :])[0]
@@ -386,6 +450,8 @@ def train_single_fold(
         "s_dual": s_dual_best.astype(np.float16),
         "s_prag": s_prag_best.astype(np.float16),
         "s_c2c": s_c2c_best.astype(np.float16),
+        "s_c2c_learned": s_c2c_learned_best.astype(np.float16),
+        "s_zeroshot": s_zeroshot_best.astype(np.float16),
         "z_pop_row": pop_row.astype(np.float32),
         "gt_meme_ids": gt_val_ids,
     }
@@ -408,6 +474,8 @@ def train_single_fold(
                 s_c2c_best if compute_c2c else None,
                 meme_profiles["log_pop"],
                 cfg.scoring.default_weights,
+                s_c2c_learned=s_c2c_learned_best if compute_c2c else None,
+                s_zeroshot=s_zeroshot_best if compute_c2c else None,
             ),
             catalog_df,
             k=cfg.scoring.top_k,
@@ -429,6 +497,10 @@ def train_single_fold(
         "s_dual": s_dual_best,
         "s_prag": s_prag_best,
         "s_c2c": s_c2c_best,
+        "s_c2c_learned": s_c2c_learned_best,
+        "s_zeroshot": s_zeroshot_best,
+        "train_e_ctx": train_e_ctx,
+        "val_e_ctx": val_e_ctx,
         "z_pop_row": pop_row,
         "prag_probs": prag_probs_best,
         "meme_profiles": meme_profiles,
@@ -452,6 +524,8 @@ def train_cv(
     oof_s_dual = np.zeros((n_occ, n_memes), dtype=np.float32)
     oof_s_prag = np.zeros((n_occ, n_memes), dtype=np.float32)
     oof_s_c2c = np.zeros((n_occ, n_memes), dtype=np.float32)
+    oof_s_c2c_learned = np.zeros((n_occ, n_memes), dtype=np.float32)
+    oof_s_zeroshot = np.zeros((n_occ, n_memes), dtype=np.float32)
     oof_z_pop = np.zeros((n_occ, n_memes), dtype=np.float32)
     oof_train_freq = np.zeros(n_occ, dtype=np.int32)
     oof_prag_probs: Dict[str, np.ndarray] = {}
@@ -479,6 +553,8 @@ def train_cv(
         oof_s_dual[val_indices] = res["s_dual"]
         oof_s_prag[val_indices] = res["s_prag"]
         oof_s_c2c[val_indices] = res["s_c2c"]
+        oof_s_c2c_learned[val_indices] = res["s_c2c_learned"]
+        oof_s_zeroshot[val_indices] = res["s_zeroshot"]
         oof_z_pop[val_indices] = res["z_pop_row"][None, :]
 
         # Record how often each GT meme appeared in its own training fold
@@ -501,7 +577,8 @@ def train_cv(
 
     # Evaluate M1 (dual only), M2 (dual + pragmatic), M3 (default & calibrated)
     top20_dual = rank_topk_dedup(oof_s_dual, catalog_df, k=cfg.scoring.top_k)
-    oof_metrics_dual = evaluate_rankings(top20_dual, gt_all)
+    oof_stratified_dual_only = _evaluate_oof_stratified(top20_dual, occ_df, oof_train_freq)
+    oof_metrics_dual = oof_stratified_dual_only["all"]
 
     w_m2 = {"dual": 1.0, "prag": float(cfg.scoring.default_weights.get("prag", 0.25)) if use_prag else 0.0}
     top20_m2 = rank_topk_dedup(
@@ -509,7 +586,10 @@ def train_cv(
         catalog_df,
         k=cfg.scoring.top_k,
     )
-    oof_metrics_m2 = evaluate_rankings(top20_m2, gt_all)
+    oof_stratified_m2 = _evaluate_oof_stratified(top20_m2, occ_df, oof_train_freq)
+    oof_metrics_m2 = oof_stratified_m2["all"]
+
+    seen_mask = oof_train_freq >= 1
 
     if cfg.scoring.calibrate_on_oof:
         calibrated_w = calibrate_fusion_weights(
@@ -519,8 +599,13 @@ def train_cv(
             oof_s_pop=oof_z_pop,
             gt_meme_ids=gt_all,
             init_weights=cfg.scoring.default_weights,
+            oof_s_c2c_learned=oof_s_c2c_learned,
+            oof_s_zeroshot=oof_s_zeroshot,
+            seen_mask=seen_mask,
             use_prag=use_prag,
             use_c2c=True,
+            use_c2c_learned=True,
+            use_zeroshot=True,
             use_pop=True,
         )
     else:
@@ -530,12 +615,18 @@ def train_cv(
 
     save_json(calibrated_w, variant_dir / "calibrated_weights.json")
 
-    fused_oof = (
-        calibrated_w["dual"] * zscore_per_query(oof_s_dual)
-        + calibrated_w["prag"] * zscore_per_query(oof_s_prag)
-        + calibrated_w["c2c"] * zscore_per_query(oof_s_c2c)
-        + calibrated_w["pop"] * oof_z_pop
+    fused_oof = fuse_scores(
+        s_dual=oof_s_dual,
+        s_prag=oof_s_prag if use_prag else None,
+        s_c2c=oof_s_c2c,
+        log_pop=None,
+        weights=calibrated_w,
+        s_c2c_learned=oof_s_c2c_learned,
+        s_zeroshot=oof_s_zeroshot,
     )
+    pop_w = float(calibrated_w.get("pop", 0.0))
+    if pop_w != 0.0:
+        fused_oof = fused_oof + pop_w * oof_z_pop
     top20_full = rank_topk_dedup(fused_oof, catalog_df, k=cfg.scoring.top_k)
 
     # Stratified evaluation using per-query train-fold frequency
@@ -549,6 +640,8 @@ def train_cv(
         "oof_dual_only": oof_metrics_dual,
         "oof_dual_pragmatic": oof_metrics_m2,
         "oof_calibrated_full": oof_stratified["all"],
+        "oof_stratified_dual_only": oof_stratified_dual_only,
+        "oof_stratified_m2": oof_stratified_m2,
         "oof_stratified": oof_stratified,
         "calibrated_weights": calibrated_w,
         "fold_summaries": fold_summaries,

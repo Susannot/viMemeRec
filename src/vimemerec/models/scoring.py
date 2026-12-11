@@ -1,8 +1,8 @@
-"""Multi-channel scoring (s_dual, s_prag, s_c2c, s_pop), z-score fusion, and SHA-256 deduplicated Top-K."""
+"""Multi-channel scoring (s_dual, s_prag PMI, softmax-kNN s_c2c, s_zeroshot, s_pop) & SHA-256 dedup."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -27,10 +27,7 @@ def compute_frozen_context_vectors(
     siglip_weight: float = 0.6,
     text_weight: float = 0.8,
 ) -> np.ndarray:
-    """Build L2-normalized concatenated frozen context representation for B1/B2/s_c2c.
-
-    If parent equals root, parent slots are still weighted gently or merged cleanly.
-    """
+    """Build L2-normalized concatenated frozen context representation for B1/B2/s_c2c."""
     root_img_shas = [str(x or "") for x in df["root_img_sha"].tolist()]
     parent_img_shas = [str(x or "") for x in df["parent_img_sha"].tolist()]
     root_txt_shas = [
@@ -49,12 +46,10 @@ def compute_frozen_context_vectors(
     r_txt, _ = text_store.batch_lookup_keys(root_txt_shas)
     p_txt, _ = text_store.batch_lookup_keys(parent_txt_shas)
 
-    # Combine root and parent per modality before concatenating across modalities
     vl_comb = _l2_norm_rows(r_vl + 0.7 * p_vl) * float(vl_weight)
     sig_comb = _l2_norm_rows(r_sig + 0.7 * p_sig) * float(siglip_weight)
     txt_comb = _l2_norm_rows(r_txt + 0.85 * p_txt) * float(text_weight)
 
-    # Zero out completely missing modalities so they don't dilute active ones
     has_vl = ((np.linalg.norm(r_vl, axis=1) + np.linalg.norm(p_vl, axis=1)) > 0)[:, None]
     has_sig = ((np.linalg.norm(r_sig, axis=1) + np.linalg.norm(p_sig, axis=1)) > 0)[:, None]
     has_txt = ((np.linalg.norm(r_txt, axis=1) + np.linalg.norm(p_txt, axis=1)) > 0)[:, None]
@@ -75,7 +70,7 @@ def compute_zeroshot_vl_scores(
     vl_weight: float = 0.7,
     siglip_weight: float = 0.3,
 ) -> np.ndarray:
-    """Zero-shot multimodal similarity (B1 baseline) in shared VL & SigLIP2 spaces."""
+    """Zero-shot multimodal similarity (B1 baseline & s_zeroshot channel) in VL + SigLIP2 spaces."""
     ordered = catalog_df.sort_values("meme_id").reset_index(drop=True)
     meme_shas = ordered["sha256"].astype(str).tolist()
     meme_vl, _ = vl_meme_store.batch_lookup_keys(meme_shas)
@@ -105,87 +100,69 @@ def compute_c2c_scores(
     train_meme_ids: np.ndarray,
     n_memes: int,
     top_k: int = 3,
+    knn_neighbors: int = 100,
+    knn_temp: float = 0.07,
+    max_sim_weight: float = 0.15,
     chunk_size: int = 256,
 ) -> np.ndarray:
-    """Exact leave-one-thread-out Context-to-Context kNN score [N_queries, N_memes].
+    """Vectorized Leave-One-Thread-Out Softmax-Weighted Top-K Neighbor Voting + Max-Sim Tie-Breaker.
 
-    For each query and candidate meme M, aggregates the top-k highest cosine similarities
-    among historical training occurrences of M in DIFFERENT threads.
+    Finds the top `knn_neighbors` most similar historical contexts in DIFFERENT threads,
+    aggregates softmax(sim / knn_temp) probability mass per meme_id (compressed via log1p),
+    and adds a gentle dense per-meme max-similarity tie-breaker so tail memes keep smooth ordering.
     """
+    del top_k  # retained in signature for backward compatibility
     n_q = len(query_ctx_vecs)
-    if n_q == 0 or len(train_ctx_vecs) == 0:
+    n_tr = len(train_ctx_vecs)
+    if n_q == 0 or n_tr == 0:
         return np.zeros((n_q, n_memes), dtype=np.float32)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Sort training items by meme_id for contiguous slice top-k on Bucket B (> top_k occs)
-    train_mids_np = np.asarray(train_meme_ids, dtype=np.int64)
-    order = np.argsort(train_mids_np, kind="stable")
-    sorted_mids = train_mids_np[order]
-    sorted_t_vecs = torch.from_numpy(train_ctx_vecs[order].astype(np.float32)).to(device)
-    sorted_t_threads = [str(train_thread_ids[i]) for i in order]
+    tr_vecs_t = torch.from_numpy(np.asarray(train_ctx_vecs, dtype=np.float32)).to(device)
+    tr_mids_t = torch.from_numpy(np.asarray(train_meme_ids, dtype=np.int64)).to(device)
+    q_vecs_t = torch.from_numpy(np.asarray(query_ctx_vecs, dtype=np.float32)).to(device)
 
-    # Pre-encode unique thread strings as integer IDs for fast vectorized same-thread masking
-    all_threads = sorted(set(str(x) for x in query_thread_ids) | set(sorted_t_threads))
+    all_threads = sorted(set(str(x) for x in query_thread_ids) | set(str(x) for x in train_thread_ids))
     t_to_int = {t: i for i, t in enumerate(all_threads)}
     q_tid_int = torch.tensor([t_to_int[str(x)] for x in query_thread_ids], dtype=torch.int64, device=device)
-    tr_tid_int = torch.tensor([t_to_int[x] for x in sorted_t_threads], dtype=torch.int64, device=device)
+    tr_tid_int = torch.tensor([t_to_int[str(x)] for x in train_thread_ids], dtype=torch.int64, device=device)
 
-    # Identify meme boundaries in sorted array
-    counts = np.bincount(sorted_mids, minlength=n_memes)
-    starts = np.zeros(n_memes, dtype=np.int64)
-    starts[1:] = np.cumsum(counts[:-1])
-
-    small_mask_cols = np.where((counts > 0) & (counts <= top_k))[0]
-    large_memes = np.where(counts > top_k)[0]
-
-    # Map every column in Bucket A (counts <= top_k)
-    small_col_indices: List[int] = []
-    small_col_mids: List[int] = []
-    for mid in small_mask_cols:
-        s, e = int(starts[mid]), int(starts[mid] + counts[mid])
-        for c in range(s, e):
-            small_col_indices.append(c)
-            small_col_mids.append(int(mid))
-
-    small_col_idx_t = torch.tensor(small_col_indices, dtype=torch.int64, device=device)
-    small_col_mid_t = torch.tensor(small_col_mids, dtype=torch.int64, device=device)
-
-    q_tensor = torch.from_numpy(query_ctx_vecs.astype(np.float32)).to(device)
+    eff_k = min(int(knn_neighbors), n_tr)
     out_scores = np.zeros((n_q, n_memes), dtype=np.float32)
 
     with torch.inference_mode():
         for start in range(0, n_q, chunk_size):
             end = min(n_q, start + chunk_size)
-            q_chunk = q_tensor[start:end]
+            q_chunk = q_vecs_t[start:end]
             qb = end - start
 
-            sim = torch.matmul(q_chunk, sorted_t_vecs.t())  # [qb, Nt]
+            sim = torch.matmul(q_chunk, tr_vecs_t.t())  # [qb, n_tr]
             same_thread = q_tid_int[start:end].unsqueeze(1) == tr_tid_int.unsqueeze(0)
-            valid = (~same_thread) & (sim > 0.0)
-            sim_pos = torch.where(valid, sim, torch.zeros_like(sim))
+            sim_masked = sim.masked_fill(same_thread, -1e9)
 
-            chunk_scores = torch.zeros((qb, n_memes), dtype=torch.float32, device=device)
+            # 1. Softmax-weighted vote across top-K nearest neighbors
+            top_vals, top_idx = torch.topk(sim_masked, k=eff_k, dim=1)
+            top_valid = top_vals > -1e8
+            top_logits = torch.where(
+                top_valid,
+                top_vals / float(knn_temp),
+                torch.full_like(top_vals, -1e9),
+            )
+            weights = torch.softmax(top_logits, dim=1) * top_valid.float()
+            top_mids = tr_mids_t[top_idx]
 
-            # Bucket A: exact mean over valid occurrences (since total occurrences <= top_k)
-            if len(small_col_idx_t) > 0:
-                s_vals = sim_pos[:, small_col_idx_t]
-                v_vals = valid[:, small_col_idx_t].float()
-                sum_vals = torch.zeros((qb, n_memes), dtype=torch.float32, device=device)
-                cnt_vals = torch.zeros((qb, n_memes), dtype=torch.float32, device=device)
-                sum_vals.index_add_(1, small_col_mid_t, s_vals)
-                cnt_vals.index_add_(1, small_col_mid_t, v_vals)
-                chunk_scores[:, small_mask_cols] = sum_vals[:, small_mask_cols] / cnt_vals[:, small_mask_cols].clamp(min=1.0)
+            votes = torch.zeros((qb, n_memes), dtype=torch.float32, device=device)
+            votes.scatter_add_(1, top_mids, weights)
+            votes = torch.log1p(votes * 10.0)
 
-            # Bucket B: exact top-k mean for memes with > top_k occurrences
-            for mid in large_memes:
-                s = int(starts[mid])
-                e = s + int(counts[mid])
-                vals = sim_pos[:, s:e]
-                v_cnt = valid[:, s:e].float().sum(dim=1).clamp(min=1.0, max=float(top_k))
-                top_vals = vals.topk(k=top_k, dim=1).values
-                chunk_scores[:, mid] = top_vals.sum(dim=1) / v_cnt
+            # 2. Dense max-similarity tie-breaker per meme (for memes outside top-K neighbors)
+            sim_nonneg = torch.where((~same_thread) & (sim > 0.0), sim, torch.zeros_like(sim))
+            max_sim = torch.zeros((qb, n_memes), dtype=torch.float32, device=device)
+            mids_expand = tr_mids_t.unsqueeze(0).expand(qb, -1)
+            max_sim.scatter_reduce_(1, mids_expand, sim_nonneg, reduce="amax", include_self=True)
 
+            chunk_scores = votes + float(max_sim_weight) * max_sim
             out_scores[start:end] = chunk_scores.cpu().numpy()
 
     return out_scores
@@ -195,7 +172,27 @@ def compute_pragmatic_scores(
     prag_probs: Dict[str, np.ndarray],
     meme_profiles: Dict[str, np.ndarray],
 ) -> np.ndarray:
-    """Compute pragmatic compatibility score [N_q, N_memes] across Target, Stance, and Function."""
+    """Compute PMI / log-lift pragmatic compatibility [N_q, N_memes] across Target, Stance, Function."""
+    if (
+        "prag_prior_target" in meme_profiles
+        and "prag_prior_stance" in meme_profiles
+        and "prag_prior_function" in meme_profiles
+    ):
+        eps = 1e-4
+        lift_t = np.log(
+            (meme_profiles["prag_target"] + eps) / (meme_profiles["prag_prior_target"][None, :] + eps)
+        )
+        lift_s = np.log(
+            (meme_profiles["prag_stance"] + eps) / (meme_profiles["prag_prior_stance"][None, :] + eps)
+        )
+        lift_f = np.log(
+            (meme_profiles["prag_function"] + eps) / (meme_profiles["prag_prior_function"][None, :] + eps)
+        )
+        s_t = prag_probs["target"] @ lift_t.T
+        s_s = prag_probs["stance"] @ lift_s.T
+        s_f = prag_probs["function"] @ lift_f.T
+        return ((s_t + s_s + s_f) / 3.0).astype(np.float32)
+
     s_t = prag_probs["target"] @ meme_profiles["prag_target"].T
     s_s = prag_probs["stance"] @ meme_profiles["prag_stance"].T
     s_f = prag_probs["function"] @ meme_profiles["prag_function"].T
@@ -217,6 +214,8 @@ def fuse_scores(
     s_c2c: Optional[np.ndarray],
     log_pop: Optional[np.ndarray],
     weights: Dict[str, float],
+    s_c2c_learned: Optional[np.ndarray] = None,
+    s_zeroshot: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Combine normalized scoring channels into final ranking score matrix [N_q, N_memes]."""
     total = float(weights.get("dual", 1.0)) * zscore_per_query(s_dual)
@@ -226,6 +225,12 @@ def fuse_scores(
     w_c2c = float(weights.get("c2c", 0.0))
     if s_c2c is not None and w_c2c != 0.0:
         total = total + w_c2c * zscore_per_query(s_c2c)
+    w_c2c_l = float(weights.get("c2c_learned", 0.0))
+    if s_c2c_learned is not None and w_c2c_l != 0.0:
+        total = total + w_c2c_l * zscore_per_query(s_c2c_learned)
+    w_zs = float(weights.get("zeroshot", 0.0))
+    if s_zeroshot is not None and w_zs != 0.0:
+        total = total + w_zs * zscore_per_query(s_zeroshot)
     w_pop = float(weights.get("pop", 0.0))
     if log_pop is not None and w_pop != 0.0:
         pop_mat = np.broadcast_to(log_pop[None, :], total.shape)
@@ -245,7 +250,6 @@ def rank_topk_dedup(
 
     n_q = scores.shape[0]
     out = np.zeros((n_q, k), dtype=np.int64)
-    # Sort descending (stable for deterministic ties)
     sorted_indices = np.argsort(-scores, axis=1, kind="mergesort")
     for i in range(n_q):
         chosen: List[int] = []

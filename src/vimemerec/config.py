@@ -66,9 +66,10 @@ class TrainingConfig:
     warmup_epochs: int = 3
     grad_clip: float = 1.0
     early_stopping_patience: int = 8
-    pragmatic_loss_weight: float = 0.30
+    pragmatic_loss_weight: float = 0.40
+    pragmatic_class_weight_power: float = 0.50
     ctx_req_loss_scale: float = 0.50
-    logit_adjust_tau: float = 0.0
+    logit_adjust_tau: float = 0.50
     dirichlet_alpha: float = 2.0
     num_workers: int = 2
 
@@ -76,8 +77,17 @@ class TrainingConfig:
 @dataclass
 class ScoringConfig:
     c2c_top_k: int = 3
+    c2c_knn_neighbors: int = 100
+    c2c_knn_temp: float = 0.07
     default_weights: Dict[str, float] = field(
-        default_factory=lambda: {"dual": 1.0, "prag": 0.25, "c2c": 0.35, "pop": 0.20}
+        default_factory=lambda: {
+            "dual": 1.0,
+            "prag": 0.25,
+            "c2c": 1.0,
+            "c2c_learned": 0.50,
+            "zeroshot": 0.25,
+            "pop": 0.40,
+        }
     )
     calibrate_on_oof: bool = True
     top_k: int = 20
@@ -109,6 +119,8 @@ class ViMemeConfig:
             "training": vars(self.training).copy(),
             "scoring": {
                 "c2c_top_k": self.scoring.c2c_top_k,
+                "c2c_knn_neighbors": self.scoring.c2c_knn_neighbors,
+                "c2c_knn_temp": self.scoring.c2c_knn_temp,
                 "default_weights": dict(self.scoring.default_weights),
                 "calibrate_on_oof": self.scoring.calibrate_on_oof,
                 "top_k": self.scoring.top_k,

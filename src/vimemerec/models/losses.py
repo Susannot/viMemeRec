@@ -1,4 +1,4 @@
-"""Full-catalog multi-positive InfoNCE and confidence-weighted pragmatic losses."""
+"""Full-catalog multi-positive InfoNCE and class-balanced confidence-weighted pragmatic losses."""
 
 from __future__ import annotations
 
@@ -39,9 +39,13 @@ def _soft_cross_entropy(
     logits: torch.Tensor,
     target_probs: torch.Tensor,
     weights: torch.Tensor,
+    class_weight: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     log_probs = F.log_softmax(logits.float(), dim=-1)
-    per_sample = -(target_probs.float() * log_probs).sum(dim=-1)
+    tp = target_probs.float()
+    if class_weight is not None:
+        tp = tp * class_weight.float().unsqueeze(0)
+    per_sample = -(tp * log_probs).sum(dim=-1)
     denom = weights.float().sum().clamp(min=1e-6)
     return (per_sample * weights.float()).sum() / denom
 
@@ -50,16 +54,29 @@ def pragmatic_soft_ce_loss(
     pragmatic_logits: Dict[str, torch.Tensor],
     batch: Dict[str, torch.Tensor],
     ctx_req_scale: float = 0.5,
+    class_weights: Optional[Dict[str, torch.Tensor]] = None,
 ) -> torch.Tensor:
-    """Confidence-weighted soft cross-entropy over target, stance, function, and context_requirement."""
+    """Class-balanced, confidence-weighted soft cross-entropy over target, stance, function, and ctx_req."""
     w = batch["sample_weight"]
-    loss_t = _soft_cross_entropy(pragmatic_logits["target"], batch["target_probs"], w)
-    loss_s = _soft_cross_entropy(pragmatic_logits["stance"], batch["stance_probs"], w)
-    loss_f = _soft_cross_entropy(pragmatic_logits["function"], batch["function_probs"], w)
+    cw = class_weights or {}
+    loss_t = _soft_cross_entropy(
+        pragmatic_logits["target"], batch["target_probs"], w, class_weight=cw.get("target")
+    )
+    loss_s = _soft_cross_entropy(
+        pragmatic_logits["stance"], batch["stance_probs"], w, class_weight=cw.get("stance")
+    )
+    loss_f = _soft_cross_entropy(
+        pragmatic_logits["function"], batch["function_probs"], w, class_weight=cw.get("function")
+    )
 
     creq_w = w * batch["has_ctx_req"]
     if float(creq_w.sum().item()) > 0.0:
-        loss_c = _soft_cross_entropy(pragmatic_logits["ctx_req"], batch["ctx_req_probs"], creq_w)
+        loss_c = _soft_cross_entropy(
+            pragmatic_logits["ctx_req"],
+            batch["ctx_req_probs"],
+            creq_w,
+            class_weight=cw.get("ctx_req"),
+        )
     else:
-        loss_c = logits_zero = pragmatic_logits["target"].new_zeros(())
+        loss_c = pragmatic_logits["target"].new_zeros(())
     return loss_t + loss_s + loss_f + float(ctx_req_scale) * loss_c

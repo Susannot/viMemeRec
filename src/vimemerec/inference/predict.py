@@ -37,6 +37,7 @@ from vimemerec.models.scoring import (
     compute_c2c_scores,
     compute_frozen_context_vectors,
     compute_pragmatic_scores,
+    compute_zeroshot_vl_scores,
     fuse_scores,
     rank_topk_dedup,
 )
@@ -292,6 +293,13 @@ def predict_submission(
     occ_frozen_vecs = compute_frozen_context_vectors(
         occ_df, vl_ctx_store, siglip_store, text_store
     )
+    s_zeroshot = (
+        compute_zeroshot_vl_scores(
+            test_df, catalog_df, vl_ctx_store, vl_meme_store, siglip_store
+        )
+        if float(weights.get("zeroshot", 0.0)) != 0.0
+        else None
+    )
 
     device_str, amp_dtype = select_torch_dtype_and_device()
     device = torch.device(device_str)
@@ -318,6 +326,7 @@ def predict_submission(
         }
 
         fold_s_dual_chunks: List[np.ndarray] = []
+        fold_e_ctx_chunks: List[np.ndarray] = []
         fold_prag: Dict[str, List[np.ndarray]] = {"target": [], "stance": [], "function": [], "ctx_req": []}
         has_prag = model.context_encoder.use_pragmatic_head
 
@@ -328,13 +337,16 @@ def predict_submission(
                 b_dev = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     ctx_out = model.encode_context(b_dev)
-                s_dual_b = torch.matmul(ctx_out["e_ctx"].float(), e_meme.float().t()).cpu().numpy()
+                e_ctx = ctx_out["e_ctx"].float()
+                s_dual_b = torch.matmul(e_ctx, e_meme.float().t()).cpu().numpy()
                 fold_s_dual_chunks.append(s_dual_b)
+                fold_e_ctx_chunks.append(e_ctx.cpu().numpy())
                 if has_prag and ctx_out["pragmatic_logits"] is not None:
                     for key, lg in ctx_out["pragmatic_logits"].items():
                         fold_prag[key].append(F.softmax(lg.float(), dim=-1).cpu().numpy())
 
         s_dual = np.concatenate(fold_s_dual_chunks, axis=0).astype(np.float32)
+        test_e_ctx = np.concatenate(fold_e_ctx_chunks, axis=0).astype(np.float32)
         if has_prag:
             p_dict = {k: np.concatenate(v, axis=0).astype(np.float32) for k, v in fold_prag.items()}
             s_prag = compute_pragmatic_scores(p_dict, meme_profiles)
@@ -343,21 +355,53 @@ def predict_submission(
         else:
             s_prag = None
 
-        # Compute fold-specific C2C score against this fold's training occurrences
+        # Compute fold-specific C2C scores against this fold's training occurrences
         train_mask = (occ_df["fold"] != fold_idx).to_numpy()
+        train_tids_fold = occ_df.loc[train_mask, "thread_id"].astype(str).tolist()
+        train_mids_fold = occ_df.loc[train_mask, "meme_id"].to_numpy(dtype=np.int64)
+        test_tids = test_df["thread_id"].astype(str).tolist()
+
         s_c2c = (
             compute_c2c_scores(
                 query_ctx_vecs=test_frozen_vecs,
-                query_thread_ids=test_df["thread_id"].astype(str).tolist(),
+                query_thread_ids=test_tids,
                 train_ctx_vecs=occ_frozen_vecs[train_mask],
-                train_thread_ids=occ_df.loc[train_mask, "thread_id"].astype(str).tolist(),
-                train_meme_ids=occ_df.loc[train_mask, "meme_id"].to_numpy(dtype=np.int64),
+                train_thread_ids=train_tids_fold,
+                train_meme_ids=train_mids_fold,
                 n_memes=n_memes,
                 top_k=cfg.scoring.c2c_top_k,
+                knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+                knn_temp=cfg.scoring.c2c_knn_temp,
             )
             if float(weights.get("c2c", 0.0)) != 0.0
             else None
         )
+
+        train_e_ctx_path = fdir / "train_e_ctx.npy"
+        if float(weights.get("c2c_learned", 0.0)) != 0.0 and train_e_ctx_path.exists():
+            train_e_ctx = np.load(train_e_ctx_path).astype(np.float32)
+            if len(train_e_ctx) == len(train_mids_fold):
+                s_c2c_learned = compute_c2c_scores(
+                    query_ctx_vecs=test_e_ctx,
+                    query_thread_ids=test_tids,
+                    train_ctx_vecs=train_e_ctx,
+                    train_thread_ids=train_tids_fold,
+                    train_meme_ids=train_mids_fold,
+                    n_memes=n_memes,
+                    top_k=cfg.scoring.c2c_top_k,
+                    knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+                    knn_temp=cfg.scoring.c2c_knn_temp,
+                )
+            else:
+                logger.warning(
+                    "Row mismatch for %s (%d vs %d train rows); skipping s_c2c_learned.",
+                    train_e_ctx_path,
+                    len(train_e_ctx),
+                    len(train_mids_fold),
+                )
+                s_c2c_learned = None
+        else:
+            s_c2c_learned = None
 
         fold_fused = fuse_scores(
             s_dual=s_dual,
@@ -365,6 +409,8 @@ def predict_submission(
             s_c2c=s_c2c,
             log_pop=meme_profiles["log_pop"],
             weights=weights,
+            s_c2c_learned=s_c2c_learned,
+            s_zeroshot=s_zeroshot,
         )
         ensemble_scores += fold_fused / float(len(fold_dirs))
 

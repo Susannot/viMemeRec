@@ -86,6 +86,8 @@ def run_cv_baselines(
             train_meme_ids=all_mids[tr_idx],
             n_memes=n_memes,
             top_k=cfg.scoring.c2c_top_k,
+            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+            knn_temp=cfg.scoring.c2c_knn_temp,
         )
         top20_b2[va_idx] = rank_topk_dedup(s_c2c, catalog_df, k=cfg.scoring.top_k)
 
@@ -147,7 +149,7 @@ def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:
         for model_key, desc in [
             ("B0_popularity", "Global train-fold popularity Top-20"),
             ("B1_zeroshot_vl", f"Zero-shot {cfg.features.vl_model} + SigLIP2"),
-            ("B2_c2c_knn", "Leave-one-thread-out Context-to-Context kNN"),
+            ("B2_c2c_knn", "Leave-one-thread-out Softmax-kNN Context-to-Context"),
         ]:
             if model_key in b_res:
                 rows.append(_row_from_stratified(model_key, desc, b_res[model_key]))
@@ -155,11 +157,12 @@ def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:
     m1_file = cdir / "M1_dual_only" / "cv_summary.json"
     if m1_file.exists():
         m1 = load_json(m1_file)
+        m1_strat = m1.get("oof_stratified_dual_only") or m1["oof_stratified"]
         rows.append(
             _row_from_stratified(
                 "M1_dual_only",
-                "Trained Dual-Encoder (5,903-way Multi-Positive InfoNCE only)",
-                m1["oof_stratified"],
+                "Trained Dual-Encoder (5,903-way Logit-Adjusted InfoNCE only)",
+                m1_strat,
                 override_all=m1["oof_dual_only"],
             )
         )
@@ -167,26 +170,35 @@ def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:
     m3_file = cdir / "M3_full_system" / "cv_summary.json"
     if m3_file.exists():
         m3 = load_json(m3_file)
-        # M2 (Dual + Pragmatic only, before C2C & pop fusion)
-        rows.append(
-            {
-                "Model": "M2_dual_pragmatic",
-                "Description": "Dual-Encoder + Multi-Task Pragmatic Head + s_prag",
-                "Recall@1": m3["oof_dual_pragmatic"]["recall@1"],
-                "Recall@5": m3["oof_dual_pragmatic"]["recall@5"],
-                "Recall@10": m3["oof_dual_pragmatic"]["recall@10"],
-                "Recall@20": m3["oof_dual_pragmatic"]["recall@20"],
-                "MRR@20": m3["oof_dual_pragmatic"]["mrr@20"],
-                "NDCG@20": m3["oof_dual_pragmatic"]["ndcg@20"],
-                "Seen_R@20": None,
-                "Tail1_R@20": None,
-                "EmptyText_R@20": None,
-            }
-        )
+        if "oof_stratified_m2" in m3:
+            rows.append(
+                _row_from_stratified(
+                    "M2_dual_pragmatic",
+                    "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
+                    m3["oof_stratified_m2"],
+                    override_all=m3["oof_dual_pragmatic"],
+                )
+            )
+        else:
+            rows.append(
+                {
+                    "Model": "M2_dual_pragmatic",
+                    "Description": "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
+                    "Recall@1": m3["oof_dual_pragmatic"]["recall@1"],
+                    "Recall@5": m3["oof_dual_pragmatic"]["recall@5"],
+                    "Recall@10": m3["oof_dual_pragmatic"]["recall@10"],
+                    "Recall@20": m3["oof_dual_pragmatic"]["recall@20"],
+                    "MRR@20": m3["oof_dual_pragmatic"]["mrr@20"],
+                    "NDCG@20": m3["oof_dual_pragmatic"]["ndcg@20"],
+                    "Seen_R@20": None,
+                    "Tail1_R@20": None,
+                    "EmptyText_R@20": None,
+                }
+            )
         rows.append(
             _row_from_stratified(
                 "M3_full_system",
-                "Full System (Dual + Pragmatic + C2C kNN + Pop Calibration)",
+                "Full System (6-Channel Dual + PMI Prag + C2C + ZeroShot + Pop)",
                 m3["oof_stratified"],
             )
         )

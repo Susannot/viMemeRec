@@ -47,19 +47,24 @@ training:
   warmup_epochs: 3
   grad_clip: 1.0
   early_stopping_patience: 8
-  pragmatic_loss_weight: 0.30
+  pragmatic_loss_weight: 0.40
+  pragmatic_class_weight_power: 0.50
   ctx_req_loss_scale: 0.50
-  logit_adjust_tau: 0.0
+  logit_adjust_tau: 0.50
   dirichlet_alpha: 2.0
   num_workers: 2
 
 scoring:
   c2c_top_k: 3
+  c2c_knn_neighbors: 100
+  c2c_knn_temp: 0.07
   default_weights:
     dual: 1.0
     prag: 0.25
-    c2c: 0.35
-    pop: 0.20
+    c2c: 1.0
+    c2c_learned: 0.50
+    zeroshot: 0.25
+    pop: 0.40
   calibrate_on_oof: true
   top_k: 20
 

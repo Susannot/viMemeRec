@@ -11,6 +11,7 @@ import pandas as pd
 from sklearn.model_selection import GroupKFold
 
 from vimemerec.data.schemas import (
+    CTX_REQ_LABELS,
     FUNCTION_LABELS,
     STANCE_LABELS,
     TARGET_LABELS,
@@ -120,30 +121,27 @@ def build_and_save_splits(
     return summary
 
 
+def _compute_class_weights(prior: np.ndarray, power: float = 0.5) -> np.ndarray:
+    if power <= 0.0:
+        return np.ones_like(prior, dtype=np.float32)
+    w = (1.0 / np.maximum(prior, 1e-3)) ** float(power)
+    w = w / np.maximum(float(w.mean()), 1e-8)
+    return np.clip(w, 0.3, 4.0).astype(np.float32)
+
+
 def fit_meme_profiles(
     train_df: pd.DataFrame,
     catalog_df: pd.DataFrame,
     text_store: Any,
     dirichlet_alpha: float = 2.0,
+    class_weight_power: float = 0.5,
 ) -> Dict[str, Any]:
-    """Compute meme empirical profiles strictly from train_df (zero validation leakage).
-
-    Returns:
-        dict with:
-          - thread_freq: np.ndarray [N_memes] int32
-          - occ_freq: np.ndarray [N_memes] int32
-          - log_pop: np.ndarray [N_memes] float32 = log1p(thread_freq)
-          - log_prior: np.ndarray [N_memes] float32 = log((occ_freq + 1) / sum)
-          - prag_target: np.ndarray [N_memes, 5] float32 (Dirichlet-smoothed)
-          - prag_stance: np.ndarray [N_memes, 5] float32 (Dirichlet-smoothed)
-          - prag_function: np.ndarray [N_memes, 9] float32 (Dirichlet-smoothed)
-          - reply_centroid: np.ndarray [N_memes, text_dim] float32 (L2-normalized or 0)
-          - has_reply: np.ndarray [N_memes] float32 (1.0 or 0.0)
-    """
+    """Compute meme empirical profiles strictly from train_df (zero validation leakage)."""
     n_memes = len(catalog_df)
     n_t = len(TARGET_LABELS)
     n_s = len(STANCE_LABELS)
     n_f = len(FUNCTION_LABELS)
+    n_c = len(CTX_REQ_LABELS)
     text_dim = int(text_store.dim)
 
     thread_sets: List[set[str]] = [set() for _ in range(n_memes)]
@@ -156,6 +154,7 @@ def fit_meme_profiles(
     t_global = np.zeros(n_t, dtype=np.float64)
     s_global = np.zeros(n_s, dtype=np.float64)
     f_global = np.zeros(n_f, dtype=np.float64)
+    c_global = np.zeros(n_c, dtype=np.float64)
 
     reply_sums = np.zeros((n_memes, text_dim), dtype=np.float64)
     reply_counts = np.zeros(n_memes, dtype=np.float64)
@@ -166,6 +165,8 @@ def fit_meme_profiles(
     t_probs = np.vstack(train_df["target_probs"].to_numpy())
     s_probs = np.vstack(train_df["stance_probs"].to_numpy())
     f_probs = np.vstack(train_df["function_probs"].to_numpy())
+    c_probs = np.vstack(train_df["ctx_req_probs"].to_numpy())
+    has_creq = train_df["has_ctx_req_label"].to_numpy(dtype=bool)
     replies = train_df["reply_text"].astype(str).tolist()
 
     for i in range(len(train_df)):
@@ -181,6 +182,8 @@ def fit_meme_profiles(
         t_global += w * t_probs[i]
         s_global += w * s_probs[i]
         f_global += w * f_probs[i]
+        if has_creq[i]:
+            c_global += w * c_probs[i]
 
         rep = replies[i].strip()
         if rep:
@@ -194,9 +197,13 @@ def fit_meme_profiles(
     probs_prior = (occ_freq.astype(np.float64) + 1.0) / float(occ_freq.sum() + n_memes)
     log_prior = np.log(probs_prior).astype(np.float32)
 
-    t_prior = t_global / max(float(t_global.sum()), 1e-8)
-    s_prior = s_global / max(float(s_global.sum()), 1e-8)
-    f_prior = f_global / max(float(f_global.sum()), 1e-8)
+    t_prior = (t_global / max(float(t_global.sum()), 1e-8)).astype(np.float32)
+    s_prior = (s_global / max(float(s_global.sum()), 1e-8)).astype(np.float32)
+    f_prior = (f_global / max(float(f_global.sum()), 1e-8)).astype(np.float32)
+    if float(c_global.sum()) > 0.0:
+        c_prior = (c_global / float(c_global.sum())).astype(np.float32)
+    else:
+        c_prior = np.full(n_c, 1.0 / float(n_c), dtype=np.float32)
 
     prag_target = (t_counts + dirichlet_alpha * t_prior[None, :])
     prag_target = (prag_target / prag_target.sum(axis=1, keepdims=True)).astype(np.float32)
@@ -224,6 +231,14 @@ def fit_meme_profiles(
         "prag_target": prag_target,
         "prag_stance": prag_stance,
         "prag_function": prag_function,
+        "prag_prior_target": t_prior,
+        "prag_prior_stance": s_prior,
+        "prag_prior_function": f_prior,
+        "prag_prior_ctx_req": c_prior,
+        "class_weight_target": _compute_class_weights(t_prior, power=class_weight_power),
+        "class_weight_stance": _compute_class_weights(s_prior, power=class_weight_power),
+        "class_weight_function": _compute_class_weights(f_prior, power=class_weight_power),
+        "class_weight_ctx_req": _compute_class_weights(c_prior, power=class_weight_power),
         "reply_centroid": reply_centroid,
         "has_reply": has_reply,
     }

@@ -126,31 +126,43 @@ def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:
     m1_file = cdir / "M1_dual_only" / "cv_summary.json"
     if m1_file.exists():
         m1 = load_json(m1_file)
-        rows.append(
-            _row_from_stratified(
-                "M1_dual_only",
-                "Trained Dual-Encoder (5,903-way Logit-Adjusted InfoNCE only)",
-                m1["stratified_m1"],
+        if "stratified_m1" in m1:
+            rows.append(
+                _row_from_stratified(
+                    "M1_dual_only",
+                    "Trained Dual-Encoder (5,903-way Logit-Adjusted InfoNCE only)",
+                    m1["stratified_m1"],
+                )
             )
-        )
+        else:
+            logger.warning(
+                "Skipping legacy %s (missing 'stratified_m1'); run scripts/04_train_cv.py to refresh.",
+                m1_file,
+            )
 
     m3_file = cdir / "M3_full_system" / "cv_summary.json"
     if m3_file.exists():
         m3 = load_json(m3_file)
-        rows.append(
-            _row_from_stratified(
-                "M2_dual_pragmatic",
-                "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
-                m3["stratified_m2"],
+        if "stratified_m2" in m3 and "stratified_m3" in m3:
+            rows.append(
+                _row_from_stratified(
+                    "M2_dual_pragmatic",
+                    "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
+                    m3["stratified_m2"],
+                )
             )
-        )
-        rows.append(
-            _row_from_stratified(
-                "M3_full_system",
-                "Full System (6-Channel Dual + PMI Prag + C2C + ZeroShot + Pop)",
-                m3["stratified_m3"],
+            rows.append(
+                _row_from_stratified(
+                    "M3_full_system",
+                    "Full System (6-Channel Dual + PMI Prag + C2C + ZeroShot + Pop)",
+                    m3["stratified_m3"],
+                )
             )
-        )
+        else:
+            logger.warning(
+                "Skipping legacy %s (missing 'stratified_m2'/'stratified_m3'); run scripts/04_train_cv.py to refresh.",
+                m3_file,
+            )
 
     df = pd.DataFrame(rows)
     df.to_csv(rdir / "ablation_summary.csv", index=False)

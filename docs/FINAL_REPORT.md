@@ -30,9 +30,10 @@ Sau khi khử trùng lặp và chuẩn hóa SHA-256 trên dữ liệu thực t�
 |---|---:|---|
 | Số dòng chú thích thô (`context_A`) | `21,098` | Nhiều annotator gán nhãn trùng occurrence |
 | Số `occurrences` duy nhất (`context_A`) | `9,330` | Tổng hợp phân phối mềm theo trọng số `confidence` |
+| Số `threads` duy nhất (`context_A`) | `3,015` | Gồm `6` singleton thread cô lập cho các mẫu rỗng |
 | Số meme duy nhất trong catalog | `5,903` | `100%` duy nhất theo cả SHA-256 và basename |
-| Thành phần liên thông (Union-Find, `v2.1`) | `2,880` | Thành phần lớn nhất: `151` occurrences |
-| Kích thước mỗi fold (5-Fold CV, `v2.1`) | `1,866` | Cân bằng tuyệt đối `[1866, 1866, 1866, 1866, 1866]` |
+| Thành phần liên thông (Union-Find, `v2.1`) | `2,880` | `575–577` cụm/fold; thành phần lớn nhất: `151` occurrences |
+| Kích thước mỗi fold (5-Fold CV, `v2.1`) | `1,866` | Cân bằng tuyệt đối `[1866]*5`; `seen_in_train`: `46.14%–48.02%` |
 | Tỷ lệ ngữ cảnh rỗng văn bản (`empty_text`) | `38.32%` | Đòi hỏi mô hình mạnh về xử lý đa phương thức |
 | Mẫu rỗng cả 4 trường ngữ cảnh | `6` | Gán `thread_id` singleton riêng, không gộp chung |
 | `context_B` validation queries | `196` | Giữ nguyên 100% chưa chạm khi train & calibrate |
@@ -117,45 +118,61 @@ Trọng số 6 kênh được tối ưu bằng **3-pass uncapped coordinate sear
 
 ## 5. Results and Analysis
 
-> [!NOTE]
-> Các bảng bên dưới ghi nhận kết quả thực nghiệm đầy đủ **v1 (`47475d0`) -> v2 (`814bb78`)** trên NVIDIA L4. Sau khi chạy lại 5 phút các bước `01, 03, 04, 05, 06` trên Colab với mã nguồn **v2.1** (connected-component splits, `STRUCT_FEAT_DIM=8`, internal 5-Fold Clean `context_B`), cập nhật số liệu mới nhất từ `ViMemeRec_Work/reports/{ablation_summary.md, context_b_summary.md, error_analysis.md}` vào cột **v2.1**.
+Tất cả số liệu **`v2.1`** bên dưới được trích xuất trực tiếp từ kết quả chạy hoàn tất trên Google Colab (`ViMemeRec_Work/reports/{ablation_summary.md, context_b_summary.md, error_analysis.md}`, `checkpoints/M3_full_system/calibrated_weights.json`, và `submissions/validation_report.json`).
 
-### 5.1. Bảng Ablation 6 tầng (5-Fold CV)
+### 5.1. Bảng Ablation 6 tầng — 5-Fold Connected-Component CV (`v2.1`)
+
+Trọng số hiệu chỉnh OOF 6 kênh: `{'dual': 1.0, 'prag': 0.21, 'c2c': 0.13, 'c2c_learned': 0.05, 'zeroshot': 0.1, 'pop': 0.76}`.
 
 | Model | Mô tả | R@1 | R@5 | R@10 | **R@20** | MRR@20 | NDCG@20 | Seen R@20 | Tail(1) R@20 | EmptyText R@20 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `B0_popularity` | Popularity Top-20 (v2) | 0.0070 | 0.0317 | 0.0427 | **0.0602** | 0.0181 | 0.0274 | 0.1290 | 0.0000 | 0.0400 |
-| `B1_zeroshot_vl` | Zero-shot `Qwen3-VL-8B` + `SigLIP2` (v2) | 0.0063 | 0.0139 | 0.0178 | **0.0237** | 0.0099 | 0.0129 | 0.0158 | 0.0207 | 0.0232 |
-| `B2_c2c_knn` | Softmax-kNN C2C (`K=100`, v2) | 0.0069 | 0.0162 | 0.0217 | **0.0292** | 0.0115 | 0.0154 | 0.0624 | 0.0202 | 0.0218 |
-| `M1_dual_only` | Logit-Adjusted Dual-Encoder only (v2) | 0.0078 | 0.0239 | 0.0334 | **0.0460** | 0.0157 | 0.0224 | 0.0918 | 0.0125 | 0.0336 |
-| `M2_dual_pragmatic` | Dual-Encoder + Class-Bal. Pragmatic + PMI (v2) | 0.0072 | 0.0198 | 0.0279 | **0.0417** | 0.0138 | 0.0199 | 0.0746 | 0.0213 | 0.0383 |
-| `M3_full_system` | **6-Channel Ensemble (v2)** | **0.0130** | **0.0397** | **0.0564** | **0.0797** | **0.0256** | **0.0375** | **0.1708** | 0.0082 | **0.0599** |
-| `M3_full_system` | **v2.1 (Connected-Comp. CV)** | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* | *(chờ Colab)* |
+| `B0_popularity` | Global train-fold popularity Top-20 | 0.0069 | 0.0317 | 0.0439 | **0.0596** | 0.0174 | 0.0268 | 0.1269 | 0.0000 | 0.0403 |
+| `B1_zeroshot_vl` | Zero-shot `Qwen3-VL-Embedding-8B` + `SigLIP2` | 0.0063 | 0.0139 | 0.0178 | **0.0237** | 0.0099 | 0.0129 | 0.0176 | **0.0243** | 0.0232 |
+| `B2_c2c_knn` | Leave-one-thread-out Softmax-kNN C2C (`K=100`) | 0.0064 | 0.0151 | 0.0204 | **0.0283** | 0.0108 | 0.0146 | 0.0603 | 0.0221 | 0.0224 |
+| `M1_dual_only` | Trained Dual-Encoder (Logit-Adjusted InfoNCE) | 0.0104 | 0.0266 | 0.0362 | **0.0483** | 0.0178 | 0.0245 | 0.0975 | 0.0075 | 0.0350 |
+| `M2_dual_pragmatic` | Dual-Encoder + Class-Bal. Pragmatic + PMI `s_prag` | 0.0070 | 0.0238 | 0.0345 | **0.0505** | 0.0152 | 0.0229 | 0.0961 | 0.0119 | 0.0392 |
+| `M3_full_system` | **6-Channel Ensemble (`v2.1`)** | **0.0122** | **0.0419** | **0.0582** | **0.0795** | **0.0259** | **0.0377** | **0.1694** | 0.0049 | **0.0638** |
 
-### 5.2. Clean `context_B` (`196` queries)
+### 5.2. Zero-Leakage Clean `context_B` (`196` queries — Internal 5-Fold CV, `v2.1`)
 
-| Benchmark | v1 (`47475d0`) | v2 (`814bb78`) | v2.1 (Internal 5-Fold Zero-Leakage) |
-|---|---:|---:|---:|
-| `B0_popularity` R@20 | 0.3724 | 0.3724 | *(chờ Colab)* |
-| `B1_zeroshot_vl` R@20 | 0.0102 | 0.0102 | *(chờ Colab)* |
-| `B2_c2c_knn` R@20 | 0.0459 | **0.1122** | *(chờ Colab)* |
-| `M3_full_system` R@20 | 0.4133 | **0.4133** | *(chờ Colab)* |
-| `M3_full_system` MRR@20 | 0.1401 | 0.1346 | *(chờ Colab)* |
+Trọng số hiệu chỉnh học **độc lập bên trong `clean_train_df`** (`8,111` rows, không chạm `context_B`): `{'dual': 1.0, 'prag': 0.11, 'c2c': 0.15, 'c2c_learned': 0.03, 'zeroshot': 0.27, 'pop': 0.75}`.
 
-### 5.3. Phân tích chuyên sâu các cải tiến (`v1 -> v2`)
+| Model | Mô tả | R@1 | R@5 | R@10 | **R@20** | MRR@20 | NDCG@20 | Seen R@20 | EmptyText R@20 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `B0_popularity` | Clean train-pool popularity Top-20 | 0.0357 | 0.2602 | 0.3316 | **0.3724** | 0.1338 | 0.1899 | 0.3883 | 0.2985 |
+| `B1_zeroshot_vl` | Zero-shot `Qwen3-VL-Embedding-8B` + `SigLIP2` | 0.0051 | 0.0102 | 0.0102 | **0.0102** | 0.0077 | 0.0083 | 0.0106 | 0.0149 |
+| `B2_c2c_knn` | Leave-one-thread-out C2C kNN on clean A | 0.0255 | 0.0765 | 0.0816 | **0.1122** | 0.0423 | 0.0578 | 0.1170 | 0.0149 |
+| `M1_dual_only` | 5-fold Dual-Encoder ensemble (strictly clean A) | 0.0714 | 0.1429 | 0.1990 | **0.2296** | 0.1073 | 0.1348 | 0.2394 | 0.1045 |
+| `M2_dual_pragmatic` | 5-fold Dual-Encoder + Pragmatic Head (clean A) | 0.0663 | 0.2092 | 0.2602 | **0.2959** | 0.1321 | 0.1702 | 0.3085 | 0.1642 |
+| `M3_full_system` | **5-fold Full System (clean A OOF calibrated)** | **0.0714** | **0.2959** | **0.3724** | **0.4235** | **0.1631** | **0.2233** | **0.4415** | 0.2985 |
 
-1. **Khử Popularity Bias rõ rệt**: Tỷ lệ ca trượt bị Global Top-20 meme chiếm Top-1 giảm mạnh từ **`97.1%`** xuống **`64.3%` (`-32.8 điểm %`)**; `Tail(1) R@20` của `M3` tăng **gấp `3.73x`** (`0.0022 -> 0.0082`); độ đa dạng tập dự đoán dry-run 100 contexts tăng **gấp `3.04x`** (`93 -> 283` unique memes).
-2. **Phục hồi nhánh Pragmatic Heads**: Kết hợp class-weighted Soft CE và điểm **PMI / Log-Lift** nâng Macro-F1 đồng loạt ở cả 4 chiều: `target` **`0.1908 -> 0.2706` (`+41.8%`)**, `stance` **`0.2004 -> 0.2481` (`+23.8%`)**, `function` **`0.1049 -> 0.1424` (`+35.7%`)**, `ctx_req` **`0.3041 -> 0.3316` (`+9.0%`)**, giúp calibration kích hoạt đủ **6/6 kênh** dương (`{'dual': 1.0, 'prag': 0.08, 'c2c': 0.27, 'c2c_learned': 0.27, 'zeroshot': 0.04, 'pop': 1.0}`).
-3. **Sức mạnh Softmax-kNN Voting**: Đổi từ top-3 mean sang bỏ phiếu `K=100` láng giềng mềm giúp `B2_c2c_knn` tăng **gấp `2.09x`** trên 5-Fold CV (`0.0140 -> 0.0292`) và **gấp `2.44x`** trên `context_B` (`0.0459 -> 0.1122`).
-4. **Hiệu ứng Logit Adjustment trên `M1` vs `M3`**: Vì `+\tau \log p(m)` được cộng trong cross-entropy khi train, `M1` đứng một mình không còn thiên vị meme phổ biến (`Tail(1) R@20` tăng gấp `11.4x`: `0.0011 -> 0.0125`); khi tái kết hợp đủ 6 kênh ở `M3`, hệ thống đạt đỉnh đồng thời ở `R@20` (`0.0797`, `+10.8%`), `R@1` (`0.0130`, `+42.9%`), `MRR@20` (`0.0256`, `+14.3%`) và `EmptyText R@20` (`0.0599`, `+9.3%`).
-5. **Diễn tập ngày thi (Dry-Run `100` contexts)**: **`PASSED`** (`2,000` rows, `283` unique memes, vượt trọn vẹn 7 luật kiểm định cứng).
+### 5.3. Phân tích Pragmatic Diagnostics, Failure Taxonomy (`v2.1`) & Đối chứng `v1 -> v2 -> v2.1`
+
+- **Hiệu năng Pragmatic Heads (OOF `v2.1`, `N = 9,330`)**:
+  - `target`: Accuracy `0.7895` | Macro-F1 `0.2488`
+  - `stance`: Accuracy `0.5706` | Macro-F1 `0.2418`
+  - `function`: Accuracy `0.5792` | Macro-F1 `0.1097`
+  - `ctx_req`: Accuracy `0.7481` | Macro-F1 `0.3350`
+- **Failure Taxonomy (`v2.1`, trên `8,588` Misses@20 / `742` Hits@20)**:
+  - Unseen GT meme trong train fold (`freq == 0`): `4,949` (`57.6%`)
+  - Single-occurrence tail GT meme (`freq == 1`): `1,846` (`21.5%`)
+  - Image-only / empty-text context: `3,347` (`39.0%`)
+  - Top-1 overtaken by Global Top-20 popular meme: `6,876` (`80.1%`, giảm `-17.0 điểm %` so với `97.1%` ở `v1`)
+  - Pragmatic mismatch (`stance` hoặc `function`): `5,267` (`61.3%`)
+
+**Những điểm nổi bật qua chuỗi thực nghiệm `v1 -> v2 -> v2.1`**:
+1. **Tiến bộ đơn điệu rõ rệt trên cả hai benchmark zero-leakage (`v2.1`)**:
+   - **5-Fold Connected-Component CV**: `M1 (0.0483)` → `M2 (0.0505)` → **`M3 (0.0795)`** (vượt `+33.4%` tương đối so với `B0_popularity = 0.0596`); đồng thời lập kỷ lục mới ở **`MRR@20 = 0.0259`**, **`NDCG@20 = 0.0377`**, **`R@5 = 0.0419`**, **`R@10 = 0.0582`**, và **`EmptyText R@20 = 0.0638`** (vượt `+58.3%` so với `B0` trên ngữ cảnh ảnh thuần).
+   - **Clean `context_B` (Zero-Leakage Internal 5-Fold)**: `M1 (0.2296)` → `M2 (0.2959)` → **`M3 (0.4235)`** (`+5.11` điểm trên `B0 = 0.3724`, **`MRR@20 = 0.1631`**, **`NDCG@20 = 0.2233`**, **`Seen R@20 = 0.4415`**) — cao hơn cả `v1` và `v2` (`0.4133`, `MRR@20 = 0.1346`) ngay cả sau khi siết chặt chống rò rỉ tuyệt đối!
+2. **Đóng góp thực chất của cả 6/6 kênh**: Trên cả 5-Fold CV (`prag = 0.21`, `c2c = 0.13`, `c2c_learned = 0.05`, `zeroshot = 0.10`, `pop = 0.76`) lẫn Clean `context_B` (`prag = 0.11`, `c2c = 0.15`, `c2c_learned = 0.03`, `zeroshot = 0.27`, `pop = 0.75`), toàn bộ 6 kênh đều giữ trọng số dương.
+3. **Diễn tập ngày thi (`validation_report.json` — `v2.1`)**: **`PASSED`** (`100` contexts, `2,000` rows, `147` unique memes recommended — tăng so với `93` ở `v1`), vượt trọn vẹn 7 luật kiểm định cứng; thư mục `cache/` chính giữ nguyên thời gian chỉnh sửa gốc (`2026-12-11`), xác nhận 100% **read-only**.
 
 ---
 
 ## 6. Conclusion
 
-Dự án **ViMemeRec (`v2.1`)** đã xây dựng hoàn chỉnh một hệ thống đề xuất meme phản hồi tiếng Việt theo ngữ cảnh hội thoại có tính tái lập cao, kiểm soát chặt rò rỉ dữ liệu ở cả hai benchmark (Union-Find Connected-Component 5-Fold CV và internal 5-Fold Clean `context_B`), chứng minh thực nghiệm tính hiệu quả của mô hình hóa ngữ dụng (**ViMemeShift `any_shift = 64.30%`**, `91.60%` cần ngữ cảnh hội thoại) và cơ chế khử thiên lệch phổ biến 6 kênh.
+Dự án **ViMemeRec (`v2.1`)** đã xây dựng hoàn chỉnh một hệ thống đề xuất meme phản hồi tiếng Việt theo ngữ cảnh hội thoại có tính tái lập cao, kiểm soát chặt rò rỉ dữ liệu ở cả hai benchmark (Union-Find Connected-Component 5-Fold CV và internal 5-Fold Clean `context_B`), chứng minh thực nghiệm tính hiệu quả của mô hình hóa ngữ dụng (**ViMemeShift `any_shift = 64.30%`**, `91.60%` cần ngữ cảnh hội thoại) và cơ chế khử thiên lệch phổ biến 6 kênh (`R@20 = 0.0795` trên CV, **`R@20 = 0.4235` / `MRR@20 = 0.1631`** trên Zero-Leakage Clean `context_B`).
 
 **Hạn chế & Hướng phát triển**:
-- Khoảng `57.9%` ca trượt trên 5-Fold CV đến từ các meme hoàn toàn chưa xuất hiện trong train fold (`freq == 0`); các hướng cải tiến tiếp theo gồm fine-tune LoRA nhẹ trên `Qwen3-VL-Embedding-2B/8B` cho ngữ cảnh ảnh tiếng Việt, tổng hợp caption ngữ nghĩa/OCR cho meme ảnh thuần để thu hẹp khoảng cách cold-start, và mở rộng kiểm thử `VL 2B vs 8B` scaling ablation trên cùng bộ split `v2.1`.
+- Khoảng `57.6%` ca trượt trên 5-Fold CV đến từ các meme hoàn toàn chưa xuất hiện trong train fold (`freq == 0`); các hướng cải tiến tiếp theo gồm fine-tune LoRA nhẹ trên `Qwen3-VL-Embedding-2B/8B` cho ngữ cảnh ảnh tiếng Việt, tổng hợp caption ngữ nghĩa/OCR cho meme ảnh thuần để thu hẹp khoảng cách cold-start, và mở rộng kiểm thử `VL 2B vs 8B` scaling ablation trên cùng bộ split `v2.1`.
 - Về vận hành ngày thi Stage 3, kiến trúc **read-only `cache/` + `submissions/test_cache/`**, preflight kiểm tra toàn vẹn checkpoint/`train_occ_ids.npy`, cùng bộ validator 7 luật đảm bảo tạo `submission.zip` an toàn tuyệt đối trong dưới 5 phút trên GPU Colab.

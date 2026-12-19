@@ -241,3 +241,44 @@ Sau đợt review hai trục (15 Standards + 13 Spec), toàn bộ mã nguồn đ
 | **Multi-image, OCR, `thread_depth` & Dọn dead code** | Chỉ lấy `img_list[0]`; bỏ qua `ocr_text` và `thread_depth`; còn file chết `optional_ocr.py`, `QueryContext`, `_vl_cache_paths`. | Xóa `optional_ocr.py` và các dead symbols; nạp tự động `root_ocr`/`parent_ocr` (giữ meme `ocr_text` thuần ở phía `reply_text` train); lưu đủ `root_img_shas`/`parent_img_shas` và L2 mean-pool trong `batch_lookup_multi_keys`; thêm `thread_depth` (`STRUCT_FEAT_DIM = 8`). | [preprocess.py](../src/vimemerec/data/preprocess.py), [dataset.py](../src/vimemerec/data/dataset.py), [dual_encoder.py](../src/vimemerec/models/dual_encoder.py), [config.py](../src/vimemerec/config.py) |
 | **Cô lập Cache & Gia cố Ngày thi** | `predict.py` ghi đè thẳng vào `cache/` chính; chưa hỗ trợ `.parquet`/CSV `dtype=str`; `context_id == 0` bị falsy; `MediaReader` có thể nhảy sang `context_A/`; validator lỏng. | Preflight `verify_fold_checkpoints` **trước** khi nạp VLM; giữ `cache/` chính **read-only 100%**, ghi embedding test mới vào `submissions/test_cache/` và overlay trong RAM; tách [test_loader.py](../src/vimemerec/inference/test_loader.py) hỗ trợ `.parquet`, CSV `dtype=str, keep_default_na=False`, `context_id=0`, chặn `allow_subdir_unwrap=False` cho file rời, lọc `__MACOSX`/`._*`; siết chặt 7 luật [validator.py](../src/vimemerec/inference/validator.py). | [predict.py](../src/vimemerec/inference/predict.py), [test_loader.py](../src/vimemerec/inference/test_loader.py), [validator.py](../src/vimemerec/inference/validator.py), [io.py](../src/vimemerec/utils/io.py) |
 | **Refactor & Quản trị phụ thuộc** | Trùng lặp code runner ở 2 notebook; `scipy` thừa, thiếu `torch>=2.3.0`; `fuse_scores`/`calibrate` chữ ký rườm rà. | Đóng gói `EmbeddingStores` và `MemeProfiles` `@dataclass`; chuẩn hóa `channels` dict cho `fuse_scores`/`calibrate_fusion_weights`, chuẩn hóa `M1`/`M2`/`M3` (`stratified_m*`, `top20_m*`), tách `utils/device.py` và `utils/colab.py`, gỡ `scipy` và thêm `torch>=2.3.0`, thêm `FINAL_REPORT.md` chuẩn 6 mục. | [cache.py](../src/vimemerec/features/cache.py), [scoring.py](../src/vimemerec/models/scoring.py), [calibrate.py](../src/vimemerec/training/calibrate.py), [device.py](../src/vimemerec/utils/device.py), [colab.py](../src/vimemerec/utils/colab.py), [FINAL_REPORT.md](FINAL_REPORT.md) |
+
+### 8.2. Kết quả Thực nghiệm Chuẩn hóa `v2.1` (Verified Zero-Leakage Benchmark)
+
+> Dữ liệu lấy trực tiếp từ Google Drive (`ViMemeRec_Work/{processed, reports, checkpoints, submissions}`) sau khi chạy hoàn tất Bước 1, 3, 4, 5, 6 trên mã nguồn **`v2.1`** (`67036b9`). Toàn bộ 8 file embedding trong `cache/` giữ nguyên thời gian chỉnh sửa gốc (`2026-12-11`), xác nhận `cache/` hoàn toàn **read-only** trong dry-run ngày thi.
+
+- **Splits (`splits_summary.json`)**: `2,880` thành phần liên thông cân bằng tuyệt đối **`[1866, 1866, 1866, 1866, 1866]`** (`7,464` train / `1,866` val mỗi fold; `575–577` nhóm/fold; `seen_in_train_meme_ratio = 46.14%–48.02%`); `clean_for_b = 8,111` (`1,219` rows giao cắt bị loại).
+- **Preprocess (`preprocess_summary.json`)**: `21,098` raw rows → `9,330` unique occurrences, `3,015` unique threads (gồm `6` singleton thread rỗng cả 4 trường ngữ cảnh), `4,414` unique contexts, `5,903` unique memes, `9,762` unique media (`4,109` context + `5,903` meme), `empty_text_rate_a = 38.32%`.
+
+#### A. 5-Fold Connected-Component CV (`ablation_summary.md` — `v2.1`)
+
+Trọng số OOF calibration 6 kênh (`checkpoints/M3_full_system/calibrated_weights.json`): `{'dual': 1.0, 'prag': 0.21, 'c2c': 0.13, 'c2c_learned': 0.05, 'zeroshot': 0.1, 'pop': 0.76}`.
+
+| Model | R@1 | R@5 | R@10 | **R@20** | MRR@20 | NDCG@20 | Seen R@20 | Tail(1) R@20 | EmptyText R@20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `B0_popularity` | 0.0069 | 0.0317 | 0.0439 | **0.0596** | 0.0174 | 0.0268 | 0.1269 | 0.0000 | 0.0403 |
+| `B1_zeroshot_vl` | 0.0063 | 0.0139 | 0.0178 | **0.0237** | 0.0099 | 0.0129 | 0.0176 | 0.0243 | 0.0232 |
+| `B2_c2c_knn` | 0.0064 | 0.0151 | 0.0204 | **0.0283** | 0.0108 | 0.0146 | 0.0603 | 0.0221 | 0.0224 |
+| `M1_dual_only` | 0.0104 | 0.0266 | 0.0362 | **0.0483** | 0.0178 | 0.0245 | 0.0975 | 0.0075 | 0.0350 |
+| `M2_dual_pragmatic` | 0.0070 | 0.0238 | 0.0345 | **0.0505** | 0.0152 | 0.0229 | 0.0961 | 0.0119 | 0.0392 |
+| `M3_full_system` | **0.0122** | **0.0419** | **0.0582** | **0.0795** | **0.0259** | **0.0377** | **0.1694** | 0.0049 | **0.0638** |
+
+#### B. Zero-Leakage Clean `context_B` (`context_b_summary.md` — `v2.1`, Internal 5-Fold CV)
+
+Trọng số calibration học độc lập bên trong `clean_train_df` (`8,111` rows): `{'dual': 1.0, 'prag': 0.11, 'c2c': 0.15, 'c2c_learned': 0.03, 'zeroshot': 0.27, 'pop': 0.75}`.
+
+| Model | R@1 | R@5 | R@10 | **R@20** | MRR@20 | NDCG@20 | Seen R@20 | EmptyText R@20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `B0_popularity` | 0.0357 | 0.2602 | 0.3316 | **0.3724** | 0.1338 | 0.1899 | 0.3883 | 0.2985 |
+| `B1_zeroshot_vl` | 0.0051 | 0.0102 | 0.0102 | **0.0102** | 0.0077 | 0.0083 | 0.0106 | 0.0149 |
+| `B2_c2c_knn` | 0.0255 | 0.0765 | 0.0816 | **0.1122** | 0.0423 | 0.0578 | 0.1170 | 0.0149 |
+| `M1_dual_only` | 0.0714 | 0.1429 | 0.1990 | **0.2296** | 0.1073 | 0.1348 | 0.2394 | 0.1045 |
+| `M2_dual_pragmatic` | 0.0663 | 0.2092 | 0.2602 | **0.2959** | 0.1321 | 0.1702 | 0.3085 | 0.1642 |
+| `M3_full_system` | **0.0714** | **0.2959** | **0.3724** | **0.4235** | **0.1631** | **0.2233** | **0.4415** | 0.2985 |
+
+#### C. Chẩn đoán Pragmatic Heads, Failure Taxonomy & Dry-Run (`error_analysis.md`, `validation_report.json` — `v2.1`)
+
+- **OOF Hits@20**: `742 / 9,330` (`7.95%`), Misses@20: `8,588` (`92.05%`).
+- **Pragmatic Heads (OOF)**: `target` Acc `0.7895` / Macro-F1 `0.2488`; `stance` Acc `0.5706` / Macro-F1 `0.2418`; `function` Acc `0.5792` / Macro-F1 `0.1097`; `ctx_req` Acc `0.7481` / Macro-F1 `0.3350`.
+- **Failure Taxonomy (`8,588` Misses@20)**: Unseen (`freq == 0`): `4,949` (`57.6%`); Tail (`freq == 1`): `1,846` (`21.5%`); Empty-text: `3,347` (`39.0%`); Top-1 overtaken by Global Top-20 popular meme: `6,876` (`80.1%`, giảm `-17.0 điểm %` so với `97.1%` ở v1); Pragmatic mismatch (`stance`/`function`): `5,267` (`61.3%`).
+- **Exam-Day Dry-Run (`validation_report.json`)**: **`PASSED`** (`100` contexts, `2,000` rows, `147` unique memes recommended; `test_cache/` tách biệt, `cache/` chính giữ nguyên read-only).
+

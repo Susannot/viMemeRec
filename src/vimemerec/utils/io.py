@@ -4,16 +4,38 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+_MANIFEST_FILENAMES = (
+    "contexts.jsonl",
+    "test_contexts.jsonl",
+    "test.jsonl",
+    "contexts.json",
+    "test_contexts.json",
+    "test.json",
+    "contexts.csv",
+    "test_contexts.csv",
+    "test.csv",
+    "contexts.parquet",
+    "test_contexts.parquet",
+    "test.parquet",
+)
+
+
+def _is_ignored_archive_entry(name: str) -> bool:
+    norm = name.replace("\\", "/")
+    if norm.endswith("/") or norm.startswith("__MACOSX/") or "/__MACOSX/" in norm:
+        return True
+    base = norm.rsplit("/", 1)[-1]
+    return base.startswith("._") or base == ".DS_Store"
+
 
 def seed_everything(seed: int = 42) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs and enable deterministic CuDNN kernels."""
     random.seed(seed)
-    os.environ["PYTHONHASHSEED"] = str(seed)
     try:
         import numpy as np
 
@@ -26,8 +48,20 @@ def seed_everything(seed: int = 42) -> None:
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
     except ImportError:
         pass
+
+
+def make_torch_generator(seed: int) -> Any:
+    """Create a seeded `torch.Generator` for deterministic DataLoader shuffling."""
+    import torch
+
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+    return gen
 
 
 def ensure_dir(path: str | Path) -> Path:
@@ -72,42 +106,58 @@ def load_json(path: str | Path) -> Any:
 class MediaReader:
     """Transparent reader for datasets packaged as a .zip archive or extracted directory."""
 
-    def __init__(self, source_path: str | Path):
+    def __init__(self, source_path: str | Path, allow_subdir_unwrap: bool = True):
         self.source_path = Path(source_path)
         if not self.source_path.exists():
             raise FileNotFoundError(f"Dataset path does not exist: {self.source_path}")
 
+        self._allow_subdir_unwrap = bool(allow_subdir_unwrap)
         self._zip: Optional[zipfile.ZipFile] = None
         self._dir_root: Optional[Path] = None
         self._zip_names: Dict[str, str] = {}
+        self._dir_basenames: Optional[Dict[str, Optional[Path]]] = None
         self.prefix: str = ""
 
         if self.source_path.is_file() and self.source_path.suffix.lower() == ".zip":
             self._zip = zipfile.ZipFile(self.source_path, "r")
-            names = [n for n in self._zip.namelist() if not n.endswith("/")]
+            names = [n for n in self._zip.namelist() if not _is_ignored_archive_entry(n)]
             self.prefix = self._detect_zip_prefix(names)
+            basename_counts: Dict[str, int] = {}
+            basename_first: Dict[str, str] = {}
             for full_name in names:
-                rel = full_name[len(self.prefix):] if self.prefix and full_name.startswith(self.prefix) else full_name
+                rel = (
+                    full_name[len(self.prefix) :]
+                    if self.prefix and full_name.startswith(self.prefix)
+                    else full_name
+                )
                 rel_norm = rel.lstrip("/")
                 self._zip_names[rel_norm] = full_name
                 self._zip_names[full_name] = full_name
-                # Also index basename under media/ fallback if unique
-                if "/" in rel_norm:
-                    base = rel_norm.rsplit("/", 1)[-1]
-                    self._zip_names.setdefault(f"__base__/{base}", full_name)
+                base = rel_norm.rsplit("/", 1)[-1]
+                basename_counts[base] = basename_counts.get(base, 0) + 1
+                basename_first.setdefault(base, full_name)
+            for base, cnt in basename_counts.items():
+                if cnt == 1:
+                    self._zip_names[f"__base__/{base}"] = basename_first[base]
         elif self.source_path.is_dir():
-            self._dir_root = self._detect_dir_root(self.source_path)
+            self._dir_root = (
+                self._detect_dir_root(self.source_path)
+                if self._allow_subdir_unwrap
+                else self.source_path
+            )
         else:
-            raise ValueError(f"Unsupported dataset source (expected .zip or directory): {self.source_path}")
+            raise ValueError(
+                f"Unsupported dataset source (expected .zip or directory): {self.source_path}"
+            )
 
     @staticmethod
     def _detect_zip_prefix(names: List[str]) -> str:
         for candidate in names:
-            if candidate.endswith("contexts.jsonl") or candidate.endswith("test.jsonl"):
+            base = candidate.rsplit("/", 1)[-1]
+            if base in _MANIFEST_FILENAMES:
                 if "/" in candidate:
                     return candidate.rsplit("/", 1)[0] + "/"
                 return ""
-        # Fallback: single top-level directory
         top_dirs = {n.split("/", 1)[0] for n in names if "/" in n}
         if len(top_dirs) == 1 and all("/" in n for n in names):
             return next(iter(top_dirs)) + "/"
@@ -115,15 +165,38 @@ class MediaReader:
 
     @staticmethod
     def _detect_dir_root(root: Path) -> Path:
-        for fname in ("contexts.jsonl", "test.jsonl", "contexts.json", "test.json"):
-            if (root / fname).exists():
+        for fname in _MANIFEST_FILENAMES:
+            if (root / fname).is_file():
                 return root
-        subdirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
-        for sub in subdirs:
-            for fname in ("contexts.jsonl", "test.jsonl", "contexts.json", "test.json"):
-                if (sub / fname).exists():
+        # Only unwrap when the directory contains a single extracted wrapper folder
+        visible_entries = [
+            p for p in root.iterdir() if not p.name.startswith(".") and p.name != "__MACOSX"
+        ]
+        if len(visible_entries) == 1 and visible_entries[0].is_dir():
+            sub = visible_entries[0]
+            for fname in _MANIFEST_FILENAMES:
+                if (sub / fname).is_file():
                     return sub
         return root
+
+    def _get_dir_basename_map(self) -> Dict[str, Optional[Path]]:
+        if self._dir_basenames is None:
+            assert self._dir_root is not None
+            mapping: Dict[str, Optional[Path]] = {}
+            for p in self._dir_root.rglob("*"):
+                if not p.is_file():
+                    continue
+                rel_str = str(p.relative_to(self._dir_root)).replace("\\", "/")
+                if _is_ignored_archive_entry(rel_str):
+                    continue
+                base = p.name
+                if base not in mapping:
+                    mapping[base] = p
+                else:
+                    # Mark ambiguous basename so fallback never guesses wrong file
+                    mapping[base] = None
+            self._dir_basenames = mapping
+        return self._dir_basenames
 
     def _resolve_zip_key(self, relpath: str) -> Optional[str]:
         norm = relpath.replace("\\", "/").lstrip("./")
@@ -140,10 +213,13 @@ class MediaReader:
         cand = self._dir_root / norm
         if cand.is_file():
             return cand
-        cand_media = self._dir_root / "media" / Path(norm).name
+        base = Path(norm).name
+        cand_media = self._dir_root / "media" / base
         if cand_media.is_file():
             return cand_media
-        return None
+        if not self._allow_subdir_unwrap:
+            return None
+        return self._get_dir_basename_map().get(base)
 
     def has_file(self, relpath: str) -> bool:
         if self._zip is not None:
@@ -178,17 +254,24 @@ class MediaReader:
         if self._zip is not None:
             out = []
             for full_name in self._zip.namelist():
-                if full_name.endswith("/"):
+                if _is_ignored_archive_entry(full_name):
                     continue
-                rel = full_name[len(self.prefix):] if self.prefix and full_name.startswith(self.prefix) else full_name
+                rel = (
+                    full_name[len(self.prefix) :]
+                    if self.prefix and full_name.startswith(self.prefix)
+                    else full_name
+                )
                 out.append(rel.lstrip("/"))
             return sorted(out)
         assert self._dir_root is not None
-        return sorted(
-            str(p.relative_to(self._dir_root)).replace("\\", "/")
-            for p in self._dir_root.rglob("*")
-            if p.is_file()
-        )
+        out_dir_files = []
+        for p in self._dir_root.rglob("*"):
+            if not p.is_file():
+                continue
+            rel_str = str(p.relative_to(self._dir_root)).replace("\\", "/")
+            if not _is_ignored_archive_entry(rel_str):
+                out_dir_files.append(rel_str)
+        return sorted(out_dir_files)
 
     def close(self) -> None:
         if self._zip is not None:

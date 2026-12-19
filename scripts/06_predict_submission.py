@@ -31,17 +31,22 @@ def _build_dry_run_test_zip(context_b_path: str | Path, out_zip: Path, limit: in
             p_imgs = list(ctx.get("parent_images") or [])
             media_rels.update(r_imgs)
             media_rels.update(p_imgs)
-            cleaned.append(
-                {
-                    "context_id": r["query_id"],
-                    "context": {
-                        "root": ctx.get("root", ""),
-                        "root_images": r_imgs,
-                        "parent": ctx.get("parent", ""),
-                        "parent_images": p_imgs,
-                    },
-                }
-            )
+            ctx_payload = {
+                "root": ctx.get("root", ""),
+                "root_images": r_imgs,
+                "parent": ctx.get("parent", ""),
+                "parent_images": p_imgs,
+            }
+            for opt_key in ("root_ocr", "parent_ocr", "thread_depth"):
+                if opt_key in ctx and ctx[opt_key] is not None:
+                    ctx_payload[opt_key] = ctx[opt_key]
+            item_payload = {
+                "context_id": r["query_id"],
+                "context": ctx_payload,
+            }
+            if "thread_depth" in r and r["thread_depth"] is not None:
+                item_payload["thread_depth"] = r["thread_depth"]
+            cleaned.append(item_payload)
 
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             jsonl_str = "\n".join(json.dumps(x, ensure_ascii=False) for x in cleaned) + "\n"
@@ -56,7 +61,11 @@ def _build_dry_run_test_zip(context_b_path: str | Path, out_zip: Path, limit: in
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Exam-Day inference and validate submission.zip.")
     parser.add_argument("--config", default="configs/default.yaml", help="Path to YAML config.")
-    parser.add_argument("--test-path", default=None, help="Path to hidden test .zip, dir, or .jsonl/.json/.csv.")
+    parser.add_argument(
+        "--test-path",
+        default=None,
+        help="Path to hidden test .zip, dir, or .jsonl/.json/.csv/.parquet.",
+    )
     parser.add_argument("--output-zip", default=None, help="Output path for submission.zip.")
     parser.add_argument("--variant-name", default="M3_full_system", help="Model variant directory.")
     parser.add_argument(

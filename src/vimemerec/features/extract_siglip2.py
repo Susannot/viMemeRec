@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-from tqdm import tqdm
 
 from vimemerec.features.cache import (
     dedup_media_items,
     from_pretrained_with_dtype,
     load_embedding_cache,
     release_gpu_memory,
-    save_embedding_cache_atomic,
+    run_batched_extraction,
     siglip_cache_paths,
 )
-from vimemerec.features.image_utils import load_rgb_image, select_torch_dtype_and_device
+from vimemerec.features.image_utils import load_rgb_image
+from vimemerec.utils.device import select_torch_dtype_and_device
 from vimemerec.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -31,12 +31,13 @@ def extract_siglip2_embeddings(
     batch_size: int = 64,
     checkpoint_every: int = 1000,
     limit: Optional[int] = None,
+    exclude_keys: Optional[set[str]] = None,
 ) -> Tuple[Path, Path]:
     """Extract and atomically cache L2-normalized SigLIP2 embeddings keyed by sha256."""
     npy_path, idx_path = siglip_cache_paths(cache_dir, model_name)
     existing_vecs, key_to_idx = load_embedding_cache(npy_path, idx_path)
 
-    unique_items = dedup_media_items(items, limit=limit)
+    unique_items = dedup_media_items(items, limit=limit, exclude_keys=exclude_keys)
     pending = [it for it in unique_items if str(it["sha256"]) not in key_to_idx]
     logger.info(
         "[SigLIP2] total=%d, cached=%d, pending=%d (model=%s)",
@@ -55,44 +56,38 @@ def extract_siglip2_embeddings(
     model = from_pretrained_with_dtype(AutoModel, model_name, dtype).to(device)
     model.eval()
 
-    chunks: List[np.ndarray] = [existing_vecs] if existing_vecs is not None and len(existing_vecs) > 0 else []
-    new_since_ckpt = 0
+    def _encode_chunk(batch_items: Sequence[Dict[str, Any]]) -> np.ndarray:
+        assert model is not None
+        pil_batch = [load_rgb_image(byte_loader(it)) for it in batch_items]
+        inputs = processor(images=pil_batch, return_tensors="pt").to(device)
+        if device == "cuda":
+            inputs = {
+                k: v.to(dtype=dtype) if v.is_floating_point() else v
+                for k, v in inputs.items()
+            }
+        with torch.inference_mode():
+            feats = model.get_image_features(**inputs)
+            if not isinstance(feats, torch.Tensor):
+                feats = getattr(feats, "pooler_output", feats[0])
+            feats = feats.float()
+            feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+            return feats.cpu().numpy().astype(np.float16)
 
     try:
-        for start in tqdm(range(0, len(pending), batch_size), desc="SigLIP2", unit="batch"):
-            batch_items = pending[start : start + batch_size]
-            pil_batch = [load_rgb_image(byte_loader(it)) for it in batch_items]
-            inputs = processor(images=pil_batch, return_tensors="pt").to(device)
-            if device == "cuda":
-                inputs = {
-                    k: v.to(dtype=dtype) if v.is_floating_point() else v
-                    for k, v in inputs.items()
-                }
-            with torch.inference_mode():
-                feats = model.get_image_features(**inputs)
-                if not isinstance(feats, torch.Tensor):
-                    feats = getattr(feats, "pooler_output", feats[0])
-                feats = feats.float()
-                feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-                emb = feats.cpu().numpy().astype(np.float16)
-
-            base_idx = sum(len(c) for c in chunks)
-            for offset, it in enumerate(batch_items):
-                key_to_idx[str(it["sha256"])] = base_idx + offset
-            chunks.append(emb)
-            new_since_ckpt += len(batch_items)
-
-            if new_since_ckpt >= checkpoint_every:
-                merged = np.concatenate(chunks, axis=0)
-                save_embedding_cache_atomic(npy_path, idx_path, merged, key_to_idx)
-                chunks = [merged]
-                new_since_ckpt = 0
-
-        if new_since_ckpt > 0 or not npy_path.exists():
-            merged = np.concatenate(chunks, axis=0)
-            save_embedding_cache_atomic(npy_path, idx_path, merged, key_to_idx)
+        run_batched_extraction(
+            pending=pending,
+            batch_size=batch_size,
+            desc="SigLIP2",
+            encode_batch_fn=_encode_chunk,
+            existing_vecs=existing_vecs,
+            key_to_idx=key_to_idx,
+            npy_path=npy_path,
+            idx_path=idx_path,
+            checkpoint_every=checkpoint_every,
+            default_dim=1152,
+        )
     finally:
-        del model
+        model = None
         release_gpu_memory()
 
     logger.info("[SigLIP2] Finished caching %d embeddings -> %s", len(key_to_idx), npy_path)

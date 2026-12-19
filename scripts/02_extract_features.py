@@ -13,7 +13,6 @@ from vimemerec.config import load_config
 from vimemerec.features.extract_siglip2 import extract_siglip2_embeddings
 from vimemerec.features.extract_text import extract_text_embeddings
 from vimemerec.features.extract_vl import extract_vl_embeddings
-from vimemerec.features.optional_ocr import extract_optional_ocr
 from vimemerec.utils.io import MediaReader
 from vimemerec.utils.logging import get_logger
 
@@ -28,7 +27,6 @@ def main() -> None:
     parser.add_argument("--skip-vl", action="store_true", help="Skip Qwen3-VL extraction.")
     parser.add_argument("--skip-siglip", action="store_true", help="Skip SigLIP2 extraction.")
     parser.add_argument("--skip-text", action="store_true", help="Skip BGE-M3 text extraction.")
-    parser.add_argument("--run-optional-ocr", action="store_true", help="Run optional OCR hook.")
     args = parser.parse_args()
 
     cfg = load_config(args.config, overrides=args.override)
@@ -104,15 +102,6 @@ def main() -> None:
                 cache_dir=cfg.paths.cache_dir,
                 model_name=cfg.features.text_model,
                 batch_size=cfg.features.text_batch_size,
-            )
-
-        if args.run_optional_ocr or cfg.features.use_optional_ocr:
-            extract_optional_ocr(
-                items=all_items,
-                byte_loader=load_bytes,
-                cache_dir=cfg.paths.cache_dir,
-                backend=cfg.features.optional_ocr_backend,
-                limit=args.limit,
             )
     finally:
         for r in readers.values():

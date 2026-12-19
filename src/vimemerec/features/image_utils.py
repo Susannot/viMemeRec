@@ -1,11 +1,11 @@
-"""Safe image loading, visual metadata inspection, and Colab GPU hardware selection."""
+"""Safe PIL image loading, alpha compositing, aspect-ratio padding, and visual metadata inspection."""
 
 from __future__ import annotations
 
 import io
 import math
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Union
 
 from PIL import Image
 
@@ -92,7 +92,6 @@ def inspect_image_bytes(data: bytes, ext: str) -> Dict[str, Any]:
                 raw_a = list(small_a.getdata())
                 transparent_ratio = sum(1 for a in raw_a if a < 16) / float(len(raw_a))
                 if transparent_ratio >= 0.15:
-                    # Check whether middle horizontal/vertical bands contain clear transparent gutters
                     rows_empty = sum(
                         1
                         for r in range(8, 56)
@@ -119,41 +118,3 @@ def inspect_image_bytes(data: bytes, ext: str) -> Dict[str, Any]:
         "has_alpha": bool(has_alpha),
         "is_sprite_like": bool(is_sprite_like),
     }
-
-
-def select_torch_dtype_and_device() -> Tuple[str, Any]:
-    """Select CUDA/CPU device and optimal dtype (bfloat16 on L4/A100/G4, float16 on T4)."""
-    import torch
-
-    if not torch.cuda.is_available():
-        return "cpu", torch.float32
-    if hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
-        return "cuda", torch.bfloat16
-    return "cuda", torch.float16
-
-
-def get_gpu_vram_gb() -> float:
-    """Return GPU total VRAM in GB, or 0.0 on CPU."""
-    import torch
-
-    if not torch.cuda.is_available():
-        return 0.0
-    props = torch.cuda.get_device_properties(0)
-    return float(props.total_memory) / (1024.0 ** 3)
-
-
-def recommended_vl_batch_size(vram_gb: float, model_name: str) -> int:
-    """Choose safe batch size for Qwen3-VL-Embedding based on GPU memory and model size."""
-    is_large = "8b" in model_name.lower() or "7b" in model_name.lower()
-    if vram_gb <= 0.0:
-        return 2 if is_large else 4
-    if is_large:
-        if vram_gb >= 36.0:
-            return 16  # A100 40/80GB, G4 96GB
-        if vram_gb >= 20.0:
-            return 4   # L4 24GB
-        return 2       # T4 16GB fallback
-    else:
-        if vram_gb >= 20.0:
-            return 32
-        return 16

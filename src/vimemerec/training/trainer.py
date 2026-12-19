@@ -1,10 +1,10 @@
-"""PyTorch training loop, 5-fold cross-validation orchestrator, and Clean context_B trainer."""
+"""PyTorch training loop, 5-fold cross-validation orchestrator, and fold-ensemble inference."""
 
 from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -13,19 +13,23 @@ from torch.utils.data import DataLoader
 
 from vimemerec.config import ViMemeConfig
 from vimemerec.data.dataset import (
-    EmbeddingStore,
     ViMemeDataset,
     build_catalog_tensors,
     collate_vimeme_batch,
 )
-from vimemerec.data.splits import fit_meme_profiles, save_meme_profiles
+from vimemerec.data.schemas import STRUCT_FEAT_DIM
+from vimemerec.data.splits import (
+    MemeProfiles,
+    fit_meme_profiles,
+    load_meme_profiles,
+    save_meme_profiles,
+)
 from vimemerec.eval.metrics import (
     evaluate_rankings,
     evaluate_stratified,
     evaluate_stratified_from_freqs,
 )
-from vimemerec.features.cache import load_embedding_stores
-from vimemerec.features.image_utils import select_torch_dtype_and_device
+from vimemerec.features.cache import EmbeddingStores
 from vimemerec.models.dual_encoder import PragmaticDualEncoder
 from vimemerec.models.encoding import (
     encode_contexts,
@@ -43,26 +47,166 @@ from vimemerec.models.scoring import (
     zscore_per_query,
 )
 from vimemerec.training.calibrate import calibrate_fusion_weights
-from vimemerec.utils.io import ensure_dir, save_json, seed_everything
+from vimemerec.utils.device import select_torch_dtype_and_device
+from vimemerec.utils.io import ensure_dir, make_torch_generator, save_json, seed_everything
 from vimemerec.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def _extract_fold_oof(
+    model: PragmaticDualEncoder,
+    ckpt_path: Path,
+    out_dir: Path,
+    fold_name: str,
+    best_epoch: int,
+    use_prag: bool,
+    compute_aux_channels: bool,
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    catalog_df: pd.DataFrame,
+    stores: EmbeddingStores,
+    meme_profiles: MemeProfiles,
+    train_eval_loader: DataLoader,
+    val_loader: DataLoader,
+    catalog_tensors_dev: Dict[str, torch.Tensor],
+    gt_val_ids: np.ndarray,
+    cfg: ViMemeConfig,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> Dict[str, Any]:
+    """Load best checkpoint, persist train embeddings/occ_ids & OOF score components."""
+    best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    model.load_state_dict(best_ckpt["model_state_dict"])
+    s_dual_best, prag_probs_best, val_e_ctx = predict_dual_and_prag(
+        model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
+    )
+    train_e_ctx = encode_contexts(
+        model, train_eval_loader, device=device, amp_dtype=amp_dtype, use_amp=use_amp
+    )
+    np.save(out_dir / "train_e_ctx.npy", train_e_ctx.astype(np.float16))
+    np.save(out_dir / "train_occ_ids.npy", train_df["occ_id"].to_numpy(dtype=np.int64))
+
+    s_prag_best = (
+        compute_pragmatic_scores(prag_probs_best, meme_profiles)
+        if (use_prag and prag_probs_best is not None)
+        else np.zeros_like(s_dual_best)
+    )
+
+    if compute_aux_channels:
+        train_ctx_vecs = compute_frozen_context_vectors(train_df, stores)
+        val_ctx_vecs = compute_frozen_context_vectors(val_df, stores)
+        train_tids = train_df["thread_id"].astype(str).tolist()
+        val_tids = val_df["thread_id"].astype(str).tolist()
+        train_mids = train_df["meme_id"].to_numpy(dtype=np.int64)
+        s_c2c_best = compute_c2c_scores(
+            query_ctx_vecs=val_ctx_vecs,
+            query_thread_ids=val_tids,
+            train_ctx_vecs=train_ctx_vecs,
+            train_thread_ids=train_tids,
+            train_meme_ids=train_mids,
+            n_memes=len(catalog_df),
+            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+            knn_temp=cfg.scoring.c2c_knn_temp,
+        )
+        s_c2c_learned_best = compute_c2c_scores(
+            query_ctx_vecs=val_e_ctx,
+            query_thread_ids=val_tids,
+            train_ctx_vecs=train_e_ctx,
+            train_thread_ids=train_tids,
+            train_meme_ids=train_mids,
+            n_memes=len(catalog_df),
+            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+            knn_temp=cfg.scoring.c2c_knn_temp,
+        )
+        s_zeroshot_best = compute_zeroshot_vl_scores(val_df, catalog_df, stores)
+    else:
+        s_c2c_best = np.zeros_like(s_dual_best)
+        s_c2c_learned_best = np.zeros_like(s_dual_best)
+        s_zeroshot_best = np.zeros_like(s_dual_best)
+
+    # Save pre-zscored fold-local popularity row vector for leak-free OOF calibration
+    pop_row = zscore_per_query(meme_profiles.log_pop[None, :])[0]
+
+    oof_payload: Dict[str, Any] = {
+        "s_dual": s_dual_best.astype(np.float16),
+        "s_prag": s_prag_best.astype(np.float16),
+        "s_c2c": s_c2c_best.astype(np.float16),
+        "s_c2c_learned": s_c2c_learned_best.astype(np.float16),
+        "s_zeroshot": s_zeroshot_best.astype(np.float16),
+        "z_pop_row": pop_row.astype(np.float32),
+        "gt_meme_ids": gt_val_ids,
+    }
+    if prag_probs_best is not None:
+        for k, arr in prag_probs_best.items():
+            oof_payload[f"prag_prob_{k}"] = arr.astype(np.float16)
+    np.savez_compressed(out_dir / "oof_components.npz", **oof_payload)
+
+    strat_m1 = evaluate_stratified(
+        rank_topk_dedup(s_dual_best, catalog_df, k=cfg.scoring.top_k),
+        val_df,
+        meme_profiles.thread_freq,
+    )
+    strat_m3_default = evaluate_stratified(
+        rank_topk_dedup(
+            fuse_scores(
+                {
+                    "dual": s_dual_best,
+                    "prag": s_prag_best if use_prag else None,
+                    "c2c": s_c2c_best if compute_aux_channels else None,
+                    "c2c_learned": s_c2c_learned_best if compute_aux_channels else None,
+                    "zeroshot": s_zeroshot_best if compute_aux_channels else None,
+                    "pop": meme_profiles.log_pop,
+                },
+                cfg.scoring.default_weights,
+            ),
+            catalog_df,
+            k=cfg.scoring.top_k,
+        ),
+        val_df,
+        meme_profiles.thread_freq,
+    )
+    fold_summary = {
+        "fold_name": fold_name,
+        "best_epoch": best_epoch,
+        "use_pragmatic": use_prag,
+        "m1_dual_only": strat_m1,
+        "m3_default": strat_m3_default,
+    }
+    save_json(fold_summary, out_dir / "fold_metrics.json")
+
+    return {
+        "fold_summary": fold_summary,
+        "s_dual": s_dual_best,
+        "s_prag": s_prag_best,
+        "s_c2c": s_c2c_best,
+        "s_c2c_learned": s_c2c_learned_best,
+        "s_zeroshot": s_zeroshot_best,
+        "train_e_ctx": train_e_ctx,
+        "val_e_ctx": val_e_ctx,
+        "z_pop_row": pop_row,
+        "prag_probs": prag_probs_best,
+        "meme_profiles": meme_profiles,
+    }
 
 
 def train_single_fold(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
     catalog_df: pd.DataFrame,
-    stores: Dict[str, EmbeddingStore],
+    stores: EmbeddingStores,
     cfg: ViMemeConfig,
     fold_name: str,
     save_dir: str | Path,
     use_pragmatic_override: Optional[bool] = None,
-    compute_c2c: bool = True,
+    compute_aux_channels: bool = True,
+    fold_seed: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Train PragmaticDualEncoder on a single leak-free fold and save best checkpoint + OOF scores."""
     out_dir = ensure_dir(save_dir)
-    seed_everything(cfg.seed)
+    eff_seed = int(cfg.seed if fold_seed is None else fold_seed)
+    seed_everything(eff_seed)
 
     use_prag = (
         cfg.model.use_pragmatic_head
@@ -74,7 +218,7 @@ def train_single_fold(
     meme_profiles = fit_meme_profiles(
         train_df=train_df,
         catalog_df=catalog_df,
-        text_store=stores["text"],
+        text_store=stores.text,
         dirichlet_alpha=cfg.training.dirichlet_alpha,
         class_weight_power=cfg.training.pragmatic_class_weight_power,
     )
@@ -82,25 +226,12 @@ def train_single_fold(
 
     catalog_tensors_cpu = build_catalog_tensors(
         catalog_df=catalog_df,
-        vl_meme_store=stores["vl_meme"],
-        siglip_store=stores["siglip"],
+        stores=stores,
         meme_profiles=meme_profiles,
     )
 
-    train_ds = ViMemeDataset(
-        train_df,
-        vl_ctx_store=stores["vl_ctx"],
-        siglip_store=stores["siglip"],
-        text_store=stores["text"],
-        is_train=True,
-    )
-    val_ds = ViMemeDataset(
-        val_df,
-        vl_ctx_store=stores["vl_ctx"],
-        siglip_store=stores["siglip"],
-        text_store=stores["text"],
-        is_train=False,
-    )
+    train_ds = ViMemeDataset(train_df, stores=stores, is_train=True)
+    val_ds = ViMemeDataset(val_df, stores=stores, is_train=False)
 
     train_loader = DataLoader(
         train_ds,
@@ -108,6 +239,7 @@ def train_single_fold(
         shuffle=True,
         drop_last=False,
         num_workers=0,
+        generator=make_torch_generator(eff_seed),
         collate_fn=collate_vimeme_batch,
     )
     train_eval_loader = DataLoader(
@@ -134,9 +266,10 @@ def train_single_fold(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     model_kwargs: Dict[str, Any] = {
-        "vl_dim": stores["vl_ctx"].dim,
-        "siglip_dim": stores["siglip"].dim,
-        "text_dim": stores["text"].dim,
+        "vl_dim": stores.vl_ctx.dim,
+        "siglip_dim": stores.siglip.dim,
+        "text_dim": stores.text.dim,
+        "struct_dim": STRUCT_FEAT_DIM,
         "embed_dim": cfg.model.embed_dim,
         "num_heads": cfg.model.num_heads,
         "dropout": cfg.model.dropout,
@@ -150,11 +283,10 @@ def train_single_fold(
     model = PragmaticDualEncoder(**model_kwargs).to(device)
 
     catalog_tensors_dev = move_batch_to_device(catalog_tensors_cpu, device)
-    log_meme_priors = torch.from_numpy(meme_profiles["log_prior"]).to(device)
+    log_meme_priors = torch.from_numpy(meme_profiles.log_prior).to(device)
     class_weights_dev = {
-        key: torch.from_numpy(meme_profiles[f"class_weight_{key}"]).to(device=device, dtype=torch.float32)
-        for key in ("target", "stance", "function", "ctx_req")
-        if f"class_weight_{key}" in meme_profiles
+        key: torch.from_numpy(arr).to(device=device, dtype=torch.float32)
+        for key, arr in meme_profiles.class_weights_dict().items()
     }
 
     optimizer = torch.optim.AdamW(
@@ -179,6 +311,12 @@ def train_single_fold(
     best_epoch = -1
     patience_left = int(cfg.training.early_stopping_patience)
     ckpt_path = out_dir / "best_model.pt"
+
+    val_weights = {
+        "dual": 1.0,
+        "prag": cfg.scoring.default_weights.get("prag", 0.25) if use_prag else 0.0,
+        "pop": cfg.scoring.default_weights.get("pop", 0.40),
+    }
 
     for epoch in range(1, total_epochs + 1):
         model.train()
@@ -224,7 +362,6 @@ def train_single_fold(
 
         scheduler.step()
 
-        # Validation evaluation
         s_dual_val, prag_probs_val, _ = predict_dual_and_prag(
             model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
         )
@@ -234,19 +371,11 @@ def train_single_fold(
             else None
         )
         val_score_mat = fuse_scores(
-            s_dual=s_dual_val,
-            s_prag=s_prag_val,
-            s_c2c=None,
-            log_pop=meme_profiles["log_pop"],
-            weights={
-                "dual": 1.0,
-                "prag": cfg.scoring.default_weights.get("prag", 0.25) if use_prag else 0.0,
-                "pop": cfg.scoring.default_weights.get("pop", 0.40),
-            },
+            {"dual": s_dual_val, "prag": s_prag_val, "pop": meme_profiles.log_pop},
+            val_weights,
         )
         top20_val = rank_topk_dedup(val_score_mat, catalog_df, k=cfg.scoring.top_k)
         val_m = evaluate_rankings(top20_val, gt_val_ids)
-        # Composite selection score prioritizes Recall@20 with MRR@20 tie-breaker
         cur_sel = val_m["recall@20"] + 0.01 * val_m["mrr@20"]
 
         if cur_sel > best_score + 1e-6:
@@ -281,136 +410,44 @@ def train_single_fold(
         if patience_left <= 0:
             break
 
-    # Load best checkpoint and extract full OOF score components
-    best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    model.load_state_dict(best_ckpt["model_state_dict"])
-    s_dual_best, prag_probs_best, val_e_ctx = predict_dual_and_prag(
-        model, val_loader, catalog_tensors_dev, device=device, amp_dtype=amp_dtype, use_amp=use_amp
+    return _extract_fold_oof(
+        model=model,
+        ckpt_path=ckpt_path,
+        out_dir=out_dir,
+        fold_name=fold_name,
+        best_epoch=best_epoch,
+        use_prag=use_prag,
+        compute_aux_channels=compute_aux_channels,
+        train_df=train_df,
+        val_df=val_df,
+        catalog_df=catalog_df,
+        stores=stores,
+        meme_profiles=meme_profiles,
+        train_eval_loader=train_eval_loader,
+        val_loader=val_loader,
+        catalog_tensors_dev=catalog_tensors_dev,
+        gt_val_ids=gt_val_ids,
+        cfg=cfg,
+        device=device,
+        amp_dtype=amp_dtype,
+        use_amp=use_amp,
     )
-    train_e_ctx = encode_contexts(
-        model, train_eval_loader, device=device, amp_dtype=amp_dtype, use_amp=use_amp
-    )
-    np.save(out_dir / "train_e_ctx.npy", train_e_ctx.astype(np.float16))
-
-    s_prag_best = (
-        compute_pragmatic_scores(prag_probs_best, meme_profiles)
-        if (use_prag and prag_probs_best is not None)
-        else np.zeros_like(s_dual_best)
-    )
-
-    if compute_c2c:
-        train_ctx_vecs = compute_frozen_context_vectors(
-            train_df, stores["vl_ctx"], stores["siglip"], stores["text"]
-        )
-        val_ctx_vecs = compute_frozen_context_vectors(
-            val_df, stores["vl_ctx"], stores["siglip"], stores["text"]
-        )
-        train_tids = train_df["thread_id"].astype(str).tolist()
-        val_tids = val_df["thread_id"].astype(str).tolist()
-        train_mids = train_df["meme_id"].to_numpy(dtype=np.int64)
-        s_c2c_best = compute_c2c_scores(
-            query_ctx_vecs=val_ctx_vecs,
-            query_thread_ids=val_tids,
-            train_ctx_vecs=train_ctx_vecs,
-            train_thread_ids=train_tids,
-            train_meme_ids=train_mids,
-            n_memes=len(catalog_df),
-            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
-            knn_temp=cfg.scoring.c2c_knn_temp,
-        )
-        s_c2c_learned_best = compute_c2c_scores(
-            query_ctx_vecs=val_e_ctx,
-            query_thread_ids=val_tids,
-            train_ctx_vecs=train_e_ctx,
-            train_thread_ids=train_tids,
-            train_meme_ids=train_mids,
-            n_memes=len(catalog_df),
-            knn_neighbors=cfg.scoring.c2c_knn_neighbors,
-            knn_temp=cfg.scoring.c2c_knn_temp,
-        )
-        s_zeroshot_best = compute_zeroshot_vl_scores(
-            val_df, catalog_df, stores["vl_ctx"], stores["vl_meme"], stores["siglip"]
-        )
-    else:
-        s_c2c_best = np.zeros_like(s_dual_best)
-        s_c2c_learned_best = np.zeros_like(s_dual_best)
-        s_zeroshot_best = np.zeros_like(s_dual_best)
-
-    # Save pre-zscored fold-local popularity row vector for leak-free OOF calibration
-    pop_row = zscore_per_query(meme_profiles["log_pop"][None, :])[0]
-
-    # Save OOF artifacts
-    oof_payload: Dict[str, Any] = {
-        "s_dual": s_dual_best.astype(np.float16),
-        "s_prag": s_prag_best.astype(np.float16),
-        "s_c2c": s_c2c_best.astype(np.float16),
-        "s_c2c_learned": s_c2c_learned_best.astype(np.float16),
-        "s_zeroshot": s_zeroshot_best.astype(np.float16),
-        "z_pop_row": pop_row.astype(np.float32),
-        "gt_meme_ids": gt_val_ids,
-    }
-    if prag_probs_best is not None:
-        for k, arr in prag_probs_best.items():
-            oof_payload[f"prag_prob_{k}"] = arr.astype(np.float16)
-    np.savez_compressed(out_dir / "oof_components.npz", **oof_payload)
-
-    # Evaluate Dual-only, Dual+Pragmatic, and Default-Full on this fold
-    strat_dual = evaluate_stratified(
-        rank_topk_dedup(s_dual_best, catalog_df, k=cfg.scoring.top_k),
-        val_df,
-        meme_profiles["thread_freq"],
-    )
-    strat_full_default = evaluate_stratified(
-        rank_topk_dedup(
-            fuse_scores(
-                s_dual_best,
-                s_prag_best if use_prag else None,
-                s_c2c_best if compute_c2c else None,
-                meme_profiles["log_pop"],
-                cfg.scoring.default_weights,
-                s_c2c_learned=s_c2c_learned_best if compute_c2c else None,
-                s_zeroshot=s_zeroshot_best if compute_c2c else None,
-            ),
-            catalog_df,
-            k=cfg.scoring.top_k,
-        ),
-        val_df,
-        meme_profiles["thread_freq"],
-    )
-    fold_summary = {
-        "fold_name": fold_name,
-        "best_epoch": best_epoch,
-        "use_pragmatic": use_prag,
-        "dual_only": strat_dual,
-        "full_default": strat_full_default,
-    }
-    save_json(fold_summary, out_dir / "fold_metrics.json")
-
-    return {
-        "fold_summary": fold_summary,
-        "s_dual": s_dual_best,
-        "s_prag": s_prag_best,
-        "s_c2c": s_c2c_best,
-        "s_c2c_learned": s_c2c_learned_best,
-        "s_zeroshot": s_zeroshot_best,
-        "train_e_ctx": train_e_ctx,
-        "val_e_ctx": val_e_ctx,
-        "z_pop_row": pop_row,
-        "prag_probs": prag_probs_best,
-        "meme_profiles": meme_profiles,
-    }
 
 
 def train_cv(
     occ_df: pd.DataFrame,
     catalog_df: pd.DataFrame,
-    stores: Dict[str, EmbeddingStore],
+    stores: EmbeddingStores,
     cfg: ViMemeConfig,
     variant_name: str = "M3_full_system",
     use_pragmatic_override: Optional[bool] = None,
+    checkpoints_root: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Run 5-Fold thread-disjoint CV, stitch OOF scores, and calibrate fusion weights."""
-    variant_dir = ensure_dir(Path(cfg.paths.checkpoints_dir) / variant_name)
+    """Run connected-component 5-Fold CV, stitch OOF scores, and calibrate fusion weights."""
+    base_ckpt_dir = (
+        Path(checkpoints_root) if checkpoints_root is not None else Path(cfg.paths.checkpoints_dir)
+    )
+    variant_dir = ensure_dir(base_ckpt_dir / variant_name)
     n_folds = int(cfg.n_folds)
     n_occ = len(occ_df)
     n_memes = len(catalog_df)
@@ -441,7 +478,8 @@ def train_cv(
             fold_name=f"{variant_name}/fold_{f}",
             save_dir=variant_dir / f"fold_{f}",
             use_pragmatic_override=use_pragmatic_override,
-            compute_c2c=True,
+            compute_aux_channels=True,
+            fold_seed=int(cfg.seed) + f,
         )
         fold_summaries.append(res["fold_summary"])
         oof_s_dual[val_indices] = res["s_dual"]
@@ -451,8 +489,7 @@ def train_cv(
         oof_s_zeroshot[val_indices] = res["s_zeroshot"]
         oof_z_pop[val_indices] = res["z_pop_row"][None, :]
 
-        # Record how often each GT meme appeared in its own training fold
-        tr_freq = res["meme_profiles"]["thread_freq"]
+        tr_freq = res["meme_profiles"].thread_freq
         gt_val = val_df["meme_id"].to_numpy(dtype=np.int64)
         oof_train_freq[val_indices] = np.array([tr_freq[m] for m in gt_val], dtype=np.int32)
 
@@ -469,38 +506,36 @@ def train_cv(
     )
     gt_all = occ_df["meme_id"].to_numpy(dtype=np.int64)
 
-    # Evaluate M1 (dual only), M2 (dual + pragmatic), M3 (default & calibrated)
-    top20_dual = rank_topk_dedup(oof_s_dual, catalog_df, k=cfg.scoring.top_k)
-    oof_stratified_dual_only = evaluate_stratified_from_freqs(top20_dual, occ_df, oof_train_freq)
-    oof_metrics_dual = oof_stratified_dual_only["all"]
+    top20_m1 = rank_topk_dedup(oof_s_dual, catalog_df, k=cfg.scoring.top_k)
+    stratified_m1 = evaluate_stratified_from_freqs(top20_m1, occ_df, oof_train_freq)
 
-    w_m2 = {"dual": 1.0, "prag": float(cfg.scoring.default_weights.get("prag", 0.25)) if use_prag else 0.0}
+    w_m2 = {
+        "dual": 1.0,
+        "prag": float(cfg.scoring.default_weights.get("prag", 0.25)) if use_prag else 0.0,
+    }
     top20_m2 = rank_topk_dedup(
-        fuse_scores(oof_s_dual, oof_s_prag if use_prag else None, None, None, w_m2),
+        fuse_scores({"dual": oof_s_dual, "prag": oof_s_prag if use_prag else None}, w_m2),
         catalog_df,
         k=cfg.scoring.top_k,
     )
-    oof_stratified_m2 = evaluate_stratified_from_freqs(top20_m2, occ_df, oof_train_freq)
-    oof_metrics_m2 = oof_stratified_m2["all"]
+    stratified_m2 = evaluate_stratified_from_freqs(top20_m2, occ_df, oof_train_freq)
 
+    oof_channels: Dict[str, Optional[np.ndarray]] = {
+        "dual": oof_s_dual,
+        "prag": oof_s_prag if use_prag else None,
+        "c2c": oof_s_c2c,
+        "c2c_learned": oof_s_c2c_learned,
+        "zeroshot": oof_s_zeroshot,
+        "pop": oof_z_pop,
+    }
     seen_mask = oof_train_freq >= 1
 
     if cfg.scoring.calibrate_on_oof:
         calibrated_w = calibrate_fusion_weights(
-            oof_s_dual=oof_s_dual,
-            oof_s_prag=oof_s_prag if use_prag else None,
-            oof_s_c2c=oof_s_c2c,
-            oof_s_pop=oof_z_pop,
+            oof_channels=oof_channels,
             gt_meme_ids=gt_all,
             init_weights=cfg.scoring.default_weights,
-            oof_s_c2c_learned=oof_s_c2c_learned,
-            oof_s_zeroshot=oof_s_zeroshot,
             seen_mask=seen_mask,
-            use_prag=use_prag,
-            use_c2c=True,
-            use_c2c_learned=True,
-            use_zeroshot=True,
-            use_pop=True,
         )
     else:
         calibrated_w = dict(cfg.scoring.default_weights)
@@ -509,42 +544,27 @@ def train_cv(
 
     save_json(calibrated_w, variant_dir / "calibrated_weights.json")
 
-    fused_oof = fuse_scores(
-        s_dual=oof_s_dual,
-        s_prag=oof_s_prag if use_prag else None,
-        s_c2c=oof_s_c2c,
-        log_pop=None,
-        weights=calibrated_w,
-        s_c2c_learned=oof_s_c2c_learned,
-        s_zeroshot=oof_s_zeroshot,
-        z_pop=oof_z_pop,
-    )
-    top20_full = rank_topk_dedup(fused_oof, catalog_df, k=cfg.scoring.top_k)
-
-    # Stratified evaluation using per-query train-fold frequency
-    oof_stratified = evaluate_stratified_from_freqs(top20_full, occ_df, oof_train_freq)
+    fused_oof = fuse_scores(oof_channels, calibrated_w)
+    top20_m3 = rank_topk_dedup(fused_oof, catalog_df, k=cfg.scoring.top_k)
+    stratified_m3 = evaluate_stratified_from_freqs(top20_m3, occ_df, oof_train_freq)
 
     cv_summary = {
         "variant": variant_name,
         "vl_model": cfg.features.vl_model,
         "vl_mrl_dim": cfg.features.vl_mrl_dim,
         "use_pragmatic": use_prag,
-        "oof_dual_only": oof_metrics_dual,
-        "oof_dual_pragmatic": oof_metrics_m2,
-        "oof_calibrated_full": oof_stratified["all"],
-        "oof_stratified_dual_only": oof_stratified_dual_only,
-        "oof_stratified_m2": oof_stratified_m2,
-        "oof_stratified": oof_stratified,
+        "stratified_m1": stratified_m1,
+        "stratified_m2": stratified_m2,
+        "stratified_m3": stratified_m3,
         "calibrated_weights": calibrated_w,
         "fold_summaries": fold_summaries,
     }
     save_json(cv_summary, variant_dir / "cv_summary.json")
 
-    # Save compact OOF predictions & pragmatic probabilities for error analysis
     oof_save: Dict[str, Any] = {
-        "top20_full": top20_full,
-        "top20_dual": top20_dual,
+        "top20_m1": top20_m1,
         "top20_m2": top20_m2,
+        "top20_m3": top20_m3,
         "oof_train_freq": oof_train_freq,
     }
     for k, arr in oof_prag_probs.items():
@@ -552,12 +572,206 @@ def train_cv(
     np.savez_compressed(variant_dir / "oof_predictions.npz", **oof_save)
 
     logger.info(
-        "[%s] OOF Recall@20: Dual=%.4f | Dual+Prag=%.4f | Full(Calibrated)=%.4f (Seen=%.4f, EmptyText=%.4f)",
+        "[%s] OOF Recall@20: M1=%.4f | M2=%.4f | M3(Calibrated)=%.4f (Seen=%.4f, EmptyText=%.4f)",
         variant_name,
-        oof_metrics_dual["recall@20"],
-        oof_metrics_m2["recall@20"],
-        oof_stratified["all"]["recall@20"],
-        oof_stratified["seen_in_train"]["recall@20"],
-        oof_stratified["empty_text"]["recall@20"],
+        stratified_m1["all"]["recall@20"],
+        stratified_m2["all"]["recall@20"],
+        stratified_m3["all"]["recall@20"],
+        stratified_m3["seen_in_train"]["recall@20"],
+        stratified_m3["empty_text"]["recall@20"],
     )
     return cv_summary
+
+
+def verify_fold_checkpoints(
+    fold_dirs: Sequence[Path],
+    train_pool_df: pd.DataFrame,
+    stores: EmbeddingStores,
+    weights: Dict[str, float],
+    expected_vl_dim: int,
+) -> None:
+    """Fail fast if checkpoints, model_kwargs, embedding dimensions, or train_occ_ids mismatch."""
+    if not fold_dirs:
+        raise FileNotFoundError("No fold checkpoints found. Run scripts/04_train_cv.py first.")
+
+    use_c2c_learned = float(weights.get("c2c_learned", 0.0)) != 0.0
+    for fdir in fold_dirs:
+        fold_idx = int(fdir.name.split("_")[-1])
+        ckpt_path = fdir / "best_model.pt"
+        prof_path = fdir / "meme_profiles.npz"
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"Missing checkpoint file: {ckpt_path}")
+        if not prof_path.is_file():
+            raise FileNotFoundError(f"Missing meme profiles file: {prof_path}")
+
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        mk = ckpt.get("model_kwargs", {})
+        ckpt_vl = int(mk.get("vl_dim", -1))
+        ckpt_sig = int(mk.get("siglip_dim", -1))
+        ckpt_txt = int(mk.get("text_dim", -1))
+        ckpt_struct = int(mk.get("struct_dim", -1))
+
+        if ckpt_vl != int(expected_vl_dim) or ckpt_vl != int(stores.vl_ctx.dim) or ckpt_vl != int(stores.vl_meme.dim):
+            raise RuntimeError(
+                f"VL dim mismatch in {ckpt_path}: ckpt={ckpt_vl}, expected={expected_vl_dim}, "
+                f"vl_ctx={stores.vl_ctx.dim}, vl_meme={stores.vl_meme.dim}"
+            )
+        if ckpt_sig != int(stores.siglip.dim):
+            raise RuntimeError(
+                f"SigLIP dim mismatch in {ckpt_path}: ckpt={ckpt_sig}, store={stores.siglip.dim}"
+            )
+        if ckpt_txt != int(stores.text.dim):
+            raise RuntimeError(
+                f"Text dim mismatch in {ckpt_path}: ckpt={ckpt_txt}, store={stores.text.dim}"
+            )
+        if ckpt_struct != STRUCT_FEAT_DIM:
+            raise RuntimeError(
+                f"struct_dim mismatch in {ckpt_path}: ckpt={ckpt_struct}, expected={STRUCT_FEAT_DIM}. "
+                "Re-run scripts/04_train_cv.py with the v2.1 schema."
+            )
+
+        if use_c2c_learned:
+            emb_path = fdir / "train_e_ctx.npy"
+            occ_ids_path = fdir / "train_occ_ids.npy"
+            if not emb_path.is_file():
+                raise FileNotFoundError(f"Missing learned C2C cache: {emb_path}")
+            if not occ_ids_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing train_occ_ids.npy in {fdir}. Re-run scripts/04_train_cv.py to regenerate fold caches."
+                )
+            expected_occ_ids = train_pool_df.loc[train_pool_df["fold"] != fold_idx, "occ_id"].to_numpy(dtype=np.int64)
+            saved_occ_ids = np.load(occ_ids_path)
+            if not np.array_equal(saved_occ_ids, expected_occ_ids):
+                raise RuntimeError(
+                    f"Split mismatch in {fdir}: saved train_occ_ids.npy does not match current occurrences_a.parquet "
+                    f"for fold != {fold_idx}. Re-run scripts/04_train_cv.py."
+                )
+            emb_rows = np.load(emb_path, mmap_mode="r").shape[0]
+            if emb_rows != len(expected_occ_ids):
+                raise RuntimeError(
+                    f"Row mismatch in {emb_path}: {emb_rows} vectors vs {len(expected_occ_ids)} expected train rows."
+                )
+
+
+def score_fold_ensemble(
+    query_df: pd.DataFrame,
+    train_pool_df: pd.DataFrame,
+    catalog_df: pd.DataFrame,
+    stores: EmbeddingStores,
+    fold_dirs: Sequence[Path],
+    weights: Dict[str, float],
+    cfg: ViMemeConfig,
+) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+    """Run verified multi-fold ensemble scoring on query_df without touching global caches."""
+    verify_fold_checkpoints(
+        fold_dirs=fold_dirs,
+        train_pool_df=train_pool_df,
+        stores=stores,
+        weights=weights,
+        expected_vl_dim=stores.vl_ctx.dim,
+    )
+
+    query_ds = ViMemeDataset(query_df, stores=stores, is_train=False)
+    query_loader = DataLoader(
+        query_ds,
+        batch_size=max(128, min(512, max(1, len(query_ds)))),
+        shuffle=False,
+        num_workers=0,
+        collate_fn=collate_vimeme_batch,
+    )
+
+    use_c2c = float(weights.get("c2c", 0.0)) != 0.0
+    use_c2c_learned = float(weights.get("c2c_learned", 0.0)) != 0.0
+    use_zeroshot = float(weights.get("zeroshot", 0.0)) != 0.0
+
+    query_frozen_vecs = compute_frozen_context_vectors(query_df, stores) if use_c2c else None
+    pool_frozen_vecs = compute_frozen_context_vectors(train_pool_df, stores) if use_c2c else None
+    s_zeroshot = compute_zeroshot_vl_scores(query_df, catalog_df, stores) if use_zeroshot else None
+
+    device_str, amp_dtype = select_torch_dtype_and_device()
+    device = torch.device(device_str)
+    use_amp = device.type == "cuda"
+
+    n_q = len(query_df)
+    n_memes = len(catalog_df)
+    n_folds = float(len(fold_dirs))
+    ensemble_scores = np.zeros((n_q, n_memes), dtype=np.float32)
+    ensemble_prag_probs: Dict[str, np.ndarray] = {}
+    query_tids = query_df["thread_id"].astype(str).tolist()
+
+    for fdir in fold_dirs:
+        fold_idx = int(fdir.name.split("_")[-1])
+        ckpt = torch.load(fdir / "best_model.pt", map_location=device, weights_only=False)
+        model = PragmaticDualEncoder(**ckpt["model_kwargs"]).to(device)
+        model.load_state_dict(ckpt["model_state_dict"])
+
+        meme_profiles = load_meme_profiles(fdir / "meme_profiles.npz")
+        catalog_tensors = move_batch_to_device(
+            build_catalog_tensors(catalog_df, stores, meme_profiles),
+            device,
+        )
+
+        s_dual, p_dict, query_e_ctx = predict_dual_and_prag(
+            model,
+            query_loader,
+            catalog_tensors,
+            device=device,
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+        )
+        if p_dict is not None:
+            s_prag = compute_pragmatic_scores(p_dict, meme_profiles)
+            for k, arr in p_dict.items():
+                if k not in ensemble_prag_probs:
+                    ensemble_prag_probs[k] = np.zeros_like(arr, dtype=np.float32)
+                ensemble_prag_probs[k] += arr / n_folds
+        else:
+            s_prag = None
+
+        train_mask = (train_pool_df["fold"] != fold_idx).to_numpy()
+        train_tids_fold = train_pool_df.loc[train_mask, "thread_id"].astype(str).tolist()
+        train_mids_fold = train_pool_df.loc[train_mask, "meme_id"].to_numpy(dtype=np.int64)
+
+        if use_c2c and query_frozen_vecs is not None and pool_frozen_vecs is not None:
+            s_c2c = compute_c2c_scores(
+                query_ctx_vecs=query_frozen_vecs,
+                query_thread_ids=query_tids,
+                train_ctx_vecs=pool_frozen_vecs[train_mask],
+                train_thread_ids=train_tids_fold,
+                train_meme_ids=train_mids_fold,
+                n_memes=n_memes,
+                knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+                knn_temp=cfg.scoring.c2c_knn_temp,
+            )
+        else:
+            s_c2c = None
+
+        if use_c2c_learned:
+            train_e_ctx = np.load(fdir / "train_e_ctx.npy").astype(np.float32)
+            s_c2c_learned = compute_c2c_scores(
+                query_ctx_vecs=query_e_ctx,
+                query_thread_ids=query_tids,
+                train_ctx_vecs=train_e_ctx,
+                train_thread_ids=train_tids_fold,
+                train_meme_ids=train_mids_fold,
+                n_memes=n_memes,
+                knn_neighbors=cfg.scoring.c2c_knn_neighbors,
+                knn_temp=cfg.scoring.c2c_knn_temp,
+            )
+        else:
+            s_c2c_learned = None
+
+        fold_fused = fuse_scores(
+            {
+                "dual": s_dual,
+                "prag": s_prag,
+                "c2c": s_c2c,
+                "c2c_learned": s_c2c_learned,
+                "zeroshot": s_zeroshot,
+                "pop": meme_profiles.log_pop,
+            },
+            weights,
+        )
+        ensemble_scores += fold_fused / n_folds
+
+    return ensemble_scores, ensemble_prag_probs

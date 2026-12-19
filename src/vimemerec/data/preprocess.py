@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -20,8 +20,10 @@ from vimemerec.data.schemas import (
     TARGET_LABELS,
     TARGET_TO_IDX,
     build_thread_id,
+    compute_context_flags,
+    extract_text_field,
+    merge_text_and_ocr,
     normalize_ext,
-    normalize_text,
 )
 from vimemerec.features.image_utils import inspect_image_bytes
 from vimemerec.utils.io import MediaReader, ensure_dir, save_json, sha256_bytes, sha256_text
@@ -57,15 +59,33 @@ def _parse_confidence(raw: Any) -> float:
 
 def _build_context_key(
     root_text: str,
-    root_img_sha: str,
+    root_img_shas: Sequence[str],
     parent_text: str,
-    parent_img_sha: str,
+    parent_img_shas: Sequence[str],
 ) -> str:
     payload = json.dumps(
-        [root_text, root_img_sha, parent_text, parent_img_sha],
+        [root_text, list(root_img_shas), parent_text, list(parent_img_shas)],
         ensure_ascii=False,
     )
     return sha256_text(payload)
+
+
+def _extract_raw_thread_depth(row: Dict[str, Any], ctx: Dict[str, Any]) -> Any:
+    for src in (ctx, row):
+        if "thread_depth" in src and src["thread_depth"] is not None:
+            return src["thread_depth"]
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else ctx.get("metadata")
+    if isinstance(meta, dict) and meta.get("thread_depth") is not None:
+        return meta.get("thread_depth")
+    return None
+
+
+def _extract_context_texts(ctx: Dict[str, Any]) -> Tuple[str, str]:
+    root_txt = extract_text_field(ctx.get("root"))
+    parent_txt = extract_text_field(ctx.get("parent"))
+    root_ocr = extract_text_field(ctx.get("root_ocr"))
+    parent_ocr = extract_text_field(ctx.get("parent_ocr"))
+    return merge_text_and_ocr(root_txt, root_ocr), merge_text_and_ocr(parent_txt, parent_ocr)
 
 
 def _hash_media_for_reader(
@@ -115,8 +135,7 @@ def preprocess_dataset(
             ctx = r.get("context", {})
             all_rels_a.extend(ctx.get("root_images") or [])
             all_rels_a.extend(ctx.get("parent_images") or [])
-            if r.get("meme"):
-                all_rels_a.append(r["meme"])
+            all_rels_a.append(r["meme"])
 
         rel_to_sha_a, sha_to_meta_a = _hash_media_for_reader(reader_a, all_rels_a, "context_a")
         logger.info("Hashed %d unique media files in context_A", len(sha_to_meta_a))
@@ -162,28 +181,28 @@ def preprocess_dataset(
         catalog_df.to_parquet(out_dir / "catalog.parquet", index=False)
         logger.info("Saved catalog.parquet with %d unique memes", len(catalog_df))
 
-        # Deduplicate occurrences in context_A
-        grouped: Dict[Tuple[str, str, str, str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+        # Deduplicate occurrences in context_A preserving full multi-image SHA tuples
+        GroupKey = Tuple[str, Tuple[str, ...], str, Tuple[str, ...], str, str]
+        grouped: Dict[GroupKey, List[Dict[str, Any]]] = defaultdict(list)
         for r in rows_a:
             ctx = r.get("context", {})
-            root_txt = normalize_text(ctx.get("root", ""))
-            parent_txt = normalize_text(ctx.get("parent", ""))
-            reply_txt = normalize_text(ctx.get("reply", ""))
-            root_imgs = ctx.get("root_images") or []
-            parent_imgs = ctx.get("parent_images") or []
-            root_sha = rel_to_sha_a[root_imgs[0]] if root_imgs else ""
-            parent_sha = rel_to_sha_a[parent_imgs[0]] if parent_imgs else ""
+            root_txt, parent_txt = _extract_context_texts(ctx)
+            reply_txt = extract_text_field(ctx.get("reply"))
+            # Optional meme OCR (Table 11) is strictly kept on reply/meme training side, NEVER query input
+            meme_ocr = extract_text_field(r.get("ocr_text"))
+            reply_full = merge_text_and_ocr(reply_txt, meme_ocr)
+            root_shas = tuple(rel_to_sha_a[p] for p in (ctx.get("root_images") or []) if p)
+            parent_shas = tuple(rel_to_sha_a[p] for p in (ctx.get("parent_images") or []) if p)
             meme_sha = rel_to_sha_a[r["meme"]]
-            key = (root_txt, root_sha, parent_txt, parent_sha, reply_txt, meme_sha)
+            key = (root_txt, root_shas, parent_txt, parent_shas, reply_full, meme_sha)
             grouped[key].append(r)
 
         occ_records: List[Dict[str, Any]] = []
-        ctx_to_memes: Dict[str, set[int]] = defaultdict(set)
+        empty_all_context_count = 0
         for occ_idx, (key, items) in enumerate(sorted(grouped.items(), key=lambda kv: kv[0])):
-            root_txt, root_sha, parent_txt, parent_sha, reply_txt, meme_sha = key
+            root_txt, root_shas, parent_txt, parent_shas, reply_txt, meme_sha = key
             meme_id = meme_sha_to_id[meme_sha]
-            ctx_key = _build_context_key(root_txt, root_sha, parent_txt, parent_sha)
-            ctx_to_memes[ctx_key].add(meme_id)
+            ctx_key = _build_context_key(root_txt, root_shas, parent_txt, parent_shas)
 
             t_counts: List[Tuple[int, float]] = []
             s_counts: List[Tuple[int, float]] = []
@@ -191,9 +210,12 @@ def preprocess_dataset(
             c_counts: List[Tuple[int, float]] = []
             confs: List[float] = []
             a_ids: List[str] = []
+            raw_depth: Any = None
 
             for item in items:
                 a_ids.append(str(item.get("a_id", "")))
+                if raw_depth is None:
+                    raw_depth = _extract_raw_thread_depth(item, item.get("context", {}))
                 lbl = item.get("labels", {})
                 conf = _parse_confidence(lbl.get("confidence", 2))
                 confs.append(conf)
@@ -204,11 +226,16 @@ def preprocess_dataset(
                 if creq in CTX_REQ_TO_IDX:
                     c_counts.append((CTX_REQ_TO_IDX[creq], conf))
 
-            has_root_text = len(root_txt) > 0
-            has_root_img = len(root_sha) > 0
-            has_parent_text = len(parent_txt) > 0
-            has_parent_img = len(parent_sha) > 0
-            is_reply_to_root = (root_txt == parent_txt) and (root_sha == parent_sha)
+            flags = compute_context_flags(
+                root_txt, root_shas, parent_txt, parent_shas, raw_thread_depth=raw_depth
+            )
+            if (
+                not flags["has_root_text"]
+                and not flags["has_root_img"]
+                and not flags["has_parent_text"]
+                and not flags["has_parent_img"]
+            ):
+                empty_all_context_count += 1
 
             occ_records.append(
                 {
@@ -216,22 +243,24 @@ def preprocess_dataset(
                     "a_id": a_ids[0],
                     "all_a_ids": a_ids,
                     "n_annotations": len(items),
-                    "thread_id": build_thread_id(root_txt, root_sha),
+                    "thread_id": build_thread_id(
+                        root_txt,
+                        root_shas,
+                        parent_text=parent_txt,
+                        parent_img_shas=parent_shas,
+                        fallback_id=f"occ_{occ_idx}",
+                    ),
                     "context_key": ctx_key,
                     "root_text": root_txt,
-                    "root_img_sha": root_sha,
+                    "root_img_sha": root_shas[0] if root_shas else "",
+                    "root_img_shas": list(root_shas),
                     "parent_text": parent_txt,
-                    "parent_img_sha": parent_sha,
+                    "parent_img_sha": parent_shas[0] if parent_shas else "",
+                    "parent_img_shas": list(parent_shas),
                     "reply_text": reply_txt,
                     "meme_id": meme_id,
                     "meme_sha": meme_sha,
-                    "has_root_text": has_root_text,
-                    "has_root_img": has_root_img,
-                    "has_parent_text": has_parent_text,
-                    "has_parent_img": has_parent_img,
-                    "is_reply_to_root": is_reply_to_root,
-                    "root_len": len(root_txt),
-                    "parent_len": len(parent_txt),
+                    **flags,
                     "target_probs": _soft_dist(t_counts, len(TARGET_LABELS), TARGET_TO_IDX["unclear"]),
                     "stance_probs": _soft_dist(s_counts, len(STANCE_LABELS), STANCE_TO_IDX["unclear"]),
                     "function_probs": _soft_dist(f_counts, len(FUNCTION_LABELS), FUNCTION_TO_IDX["unclear"]),
@@ -242,8 +271,11 @@ def preprocess_dataset(
                 }
             )
 
-        for rec in occ_records:
-            rec["all_context_meme_ids"] = sorted(ctx_to_memes[rec["context_key"]])
+        if empty_all_context_count > 0:
+            logger.info(
+                "Retained %d occurrences with all 4 context modalities empty (assigned isolated singleton thread_ids).",
+                empty_all_context_count,
+            )
 
         occ_df = pd.DataFrame(occ_records)
         occ_df.to_parquet(out_dir / "occurrences_a.parquet", index=False)
@@ -275,11 +307,6 @@ def preprocess_dataset(
             if jsonl_b is None:
                 raise FileNotFoundError(f"contexts.jsonl not found in {context_b_path}")
             rows_b = reader_b.read_jsonl(jsonl_b)
-            targets_file = reader_b.find_first_existing(["targets.jsonl"])
-            target_map: Dict[str, List[str]] = {}
-            if targets_file is not None:
-                for trow in reader_b.read_jsonl(targets_file):
-                    target_map[str(trow["query_id"])] = list(trow.get("a_ids", []))
 
             all_rels_b: List[str] = []
             for r in rows_b:
@@ -313,37 +340,39 @@ def preprocess_dataset(
             for idx, r in enumerate(rows_b):
                 ctx = r.get("context", {})
                 qid = str(r["query_id"])
-                root_txt = normalize_text(ctx.get("root", ""))
-                parent_txt = normalize_text(ctx.get("parent", ""))
-                root_imgs = ctx.get("root_images") or []
-                parent_imgs = ctx.get("parent_images") or []
-                root_sha = rel_to_sha_b[root_imgs[0]] if root_imgs else ""
-                parent_sha = rel_to_sha_b[parent_imgs[0]] if parent_imgs else ""
+                root_txt, parent_txt = _extract_context_texts(ctx)
+                root_shas = [rel_to_sha_b[p] for p in (ctx.get("root_images") or []) if p]
+                parent_shas = [rel_to_sha_b[p] for p in (ctx.get("parent_images") or []) if p]
                 meme_sha = rel_to_sha_b[r["meme"]] if r.get("meme") else ""
                 meme_id = meme_sha_to_id.get(meme_sha, -1)
                 lbl = r.get("labels", {})
+                raw_depth = _extract_raw_thread_depth(r, ctx)
+                flags = compute_context_flags(
+                    root_txt, root_shas, parent_txt, parent_shas, raw_thread_depth=raw_depth
+                )
 
                 b_records.append(
                     {
                         "b_idx": idx,
                         "query_id": qid,
-                        "thread_id": build_thread_id(root_txt, root_sha),
-                        "context_key": _build_context_key(root_txt, root_sha, parent_txt, parent_sha),
+                        "thread_id": build_thread_id(
+                            root_txt,
+                            root_shas,
+                            parent_text=parent_txt,
+                            parent_img_shas=parent_shas,
+                            fallback_id=f"b_{qid}",
+                        ),
+                        "context_key": _build_context_key(root_txt, root_shas, parent_txt, parent_shas),
                         "root_text": root_txt,
-                        "root_img_sha": root_sha,
+                        "root_img_sha": root_shas[0] if root_shas else "",
+                        "root_img_shas": root_shas,
                         "parent_text": parent_txt,
-                        "parent_img_sha": parent_sha,
+                        "parent_img_sha": parent_shas[0] if parent_shas else "",
+                        "parent_img_shas": parent_shas,
                         "gt_meme_id": meme_id,
                         "gt_meme_sha": meme_sha,
                         "gt_meme_filename": Path(r["meme"]).name if r.get("meme") else "",
-                        "target_a_ids": target_map.get(qid, []),
-                        "has_root_text": len(root_txt) > 0,
-                        "has_root_img": len(root_sha) > 0,
-                        "has_parent_text": len(parent_txt) > 0,
-                        "has_parent_img": len(parent_sha) > 0,
-                        "is_reply_to_root": (root_txt == parent_txt) and (root_sha == parent_sha),
-                        "root_len": len(root_txt),
-                        "parent_len": len(parent_txt),
+                        **flags,
                         # Stored for post-hoc evaluation & error analysis ONLY (never query input!)
                         "gt_target": str(lbl.get("target", "unclear")),
                         "gt_stance": str(lbl.get("stance", "unclear")),
@@ -372,6 +401,7 @@ def preprocess_dataset(
         "empty_text_rate_a": float(
             ((~occ_df["has_root_text"]) & (~occ_df["has_parent_text"])).mean()
         ),
+        "empty_all_context_count_a": int(empty_all_context_count),
     }
     save_json(summary, out_dir / "preprocess_summary.json")
     logger.info("Preprocess summary: %s", json.dumps(summary, ensure_ascii=False))

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
 
 from vimemerec.config import ViMemeConfig
-from vimemerec.data.dataset import EmbeddingStore
 from vimemerec.data.splits import fit_meme_profiles
 from vimemerec.eval.metrics import evaluate_stratified_from_freqs
+from vimemerec.features.cache import EmbeddingStores
 from vimemerec.models.scoring import (
     compute_c2c_scores,
     compute_frozen_context_vectors,
@@ -27,7 +27,7 @@ logger = get_logger(__name__)
 def run_cv_baselines(
     occ_df: pd.DataFrame,
     catalog_df: pd.DataFrame,
-    stores: Dict[str, EmbeddingStore],
+    stores: EmbeddingStores,
     cfg: ViMemeConfig,
 ) -> Dict[str, Any]:
     """Evaluate B0 (Popularity), B1 (Zero-Shot VL+SigLIP2), and B2 (C2C kNN) on 5-fold CV."""
@@ -42,19 +42,11 @@ def run_cv_baselines(
 
     # B1 (Zero-Shot) has no training parameters; evaluate directly on all queries
     logger.info("[Baselines] Computing B1_zeroshot_vl on %d occurrences...", n_occ)
-    s_b1 = compute_zeroshot_vl_scores(
-        occ_df,
-        catalog_df,
-        vl_ctx_store=stores["vl_ctx"],
-        vl_meme_store=stores["vl_meme"],
-        siglip_store=stores["siglip"],
-    )
+    s_b1 = compute_zeroshot_vl_scores(occ_df, catalog_df, stores=stores)
     top20_b1 = rank_topk_dedup(s_b1, catalog_df, k=cfg.scoring.top_k)
 
     # Precompute frozen context vectors once for B2 C2C kNN
-    all_ctx_vecs = compute_frozen_context_vectors(
-        occ_df, stores["vl_ctx"], stores["siglip"], stores["text"]
-    )
+    all_ctx_vecs = compute_frozen_context_vectors(occ_df, stores=stores)
     all_threads = occ_df["thread_id"].astype(str).tolist()
     all_mids = occ_df["meme_id"].to_numpy(dtype=np.int64)
 
@@ -68,13 +60,13 @@ def run_cv_baselines(
         profiles = fit_meme_profiles(
             train_df,
             catalog_df,
-            stores["text"],
+            stores.text,
             dirichlet_alpha=cfg.training.dirichlet_alpha,
         )
-        tr_freq = profiles["thread_freq"]
+        tr_freq = profiles.thread_freq
         oof_train_freq[va_idx] = np.array([tr_freq[m] for m in gt_ids[va_idx]], dtype=np.int32)
 
-        b0_scores = np.broadcast_to(profiles["log_pop"][None, :], (len(va_idx), n_memes))
+        b0_scores = np.broadcast_to(profiles.log_pop[None, :], (len(va_idx), n_memes))
         top20_b0[va_idx] = rank_topk_dedup(b0_scores, catalog_df, k=cfg.scoring.top_k)
 
         # B2 C2C kNN strictly from fold's train_df
@@ -134,49 +126,29 @@ def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:
     m1_file = cdir / "M1_dual_only" / "cv_summary.json"
     if m1_file.exists():
         m1 = load_json(m1_file)
-        m1_strat = m1.get("oof_stratified_dual_only") or m1["oof_stratified"]
         rows.append(
             _row_from_stratified(
                 "M1_dual_only",
                 "Trained Dual-Encoder (5,903-way Logit-Adjusted InfoNCE only)",
-                m1_strat,
-                override_all=m1["oof_dual_only"],
+                m1["stratified_m1"],
             )
         )
 
     m3_file = cdir / "M3_full_system" / "cv_summary.json"
     if m3_file.exists():
         m3 = load_json(m3_file)
-        if "oof_stratified_m2" in m3:
-            rows.append(
-                _row_from_stratified(
-                    "M2_dual_pragmatic",
-                    "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
-                    m3["oof_stratified_m2"],
-                    override_all=m3["oof_dual_pragmatic"],
-                )
+        rows.append(
+            _row_from_stratified(
+                "M2_dual_pragmatic",
+                "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
+                m3["stratified_m2"],
             )
-        else:
-            rows.append(
-                {
-                    "Model": "M2_dual_pragmatic",
-                    "Description": "Dual-Encoder + Class-Balanced Pragmatic Head + PMI s_prag",
-                    "Recall@1": m3["oof_dual_pragmatic"]["recall@1"],
-                    "Recall@5": m3["oof_dual_pragmatic"]["recall@5"],
-                    "Recall@10": m3["oof_dual_pragmatic"]["recall@10"],
-                    "Recall@20": m3["oof_dual_pragmatic"]["recall@20"],
-                    "MRR@20": m3["oof_dual_pragmatic"]["mrr@20"],
-                    "NDCG@20": m3["oof_dual_pragmatic"]["ndcg@20"],
-                    "Seen_R@20": None,
-                    "Tail1_R@20": None,
-                    "EmptyText_R@20": None,
-                }
-            )
+        )
         rows.append(
             _row_from_stratified(
                 "M3_full_system",
                 "Full System (6-Channel Dual + PMI Prag + C2C + ZeroShot + Pop)",
-                m3["oof_stratified"],
+                m3["stratified_m3"],
             )
         )
 
@@ -184,7 +156,7 @@ def export_ablation_ladder(cfg: ViMemeConfig) -> pd.DataFrame:
     df.to_csv(rdir / "ablation_summary.csv", index=False)
 
     md_lines = [
-        "# ViMemeRec — 5-Fold Cross-Validation Ablation Summary",
+        "# ViMemeRec — 5-Fold Connected-Component CV Ablation Summary",
         "",
         f"- **VLM Backbone**: `{cfg.features.vl_model}` (MRL dim `{cfg.features.vl_mrl_dim}`)",
         f"- **Vision Backbone**: `{cfg.features.siglip_model}`",
@@ -212,9 +184,8 @@ def _row_from_stratified(
     name: str,
     desc: str,
     strat: Dict[str, Dict[str, float]],
-    override_all: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    a = override_all if override_all is not None else strat["all"]
+    a = strat["all"]
     return {
         "Model": name,
         "Description": desc,

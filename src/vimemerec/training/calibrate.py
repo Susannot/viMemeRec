@@ -36,53 +36,45 @@ def _fast_recall_mrr_at_20(
     return all_r20, all_mrr, seen_r20, seen_mrr
 
 
+_AUX_CHANNEL_DEFAULTS: Tuple[Tuple[str, float], ...] = (
+    ("prag", 0.25),
+    ("c2c", 1.0),
+    ("c2c_learned", 0.50),
+    ("zeroshot", 0.25),
+    ("pop", 0.40),
+)
+
+
 def calibrate_fusion_weights(
-    oof_s_dual: np.ndarray,
-    oof_s_prag: Optional[np.ndarray],
-    oof_s_c2c: Optional[np.ndarray],
-    oof_s_pop: Optional[np.ndarray],
+    oof_channels: Dict[str, Optional[np.ndarray]],
     gt_meme_ids: np.ndarray,
     init_weights: Dict[str, float],
-    oof_s_c2c_learned: Optional[np.ndarray] = None,
-    oof_s_zeroshot: Optional[np.ndarray] = None,
     seen_mask: Optional[np.ndarray] = None,
-    use_prag: bool = True,
-    use_c2c: bool = True,
-    use_c2c_learned: bool = True,
-    use_zeroshot: bool = True,
-    use_pop: bool = True,
 ) -> Dict[str, float]:
     """Optimize 6-channel fusion weights with uncapped grid (0..4) on OOF Recall@20."""
+    oof_s_dual = oof_channels.get("dual")
+    if oof_s_dual is None:
+        raise ValueError("calibrate_fusion_weights requires oof_channels['dual'].")
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     valid = gt_meme_ids >= 0
-    z_dual = torch.from_numpy(zscore_per_query(oof_s_dual[valid])).to(device)
-    z_prag = (
-        torch.from_numpy(zscore_per_query(oof_s_prag[valid])).to(device)
-        if use_prag and oof_s_prag is not None
-        else None
-    )
-    z_c2c = (
-        torch.from_numpy(zscore_per_query(oof_s_c2c[valid])).to(device)
-        if use_c2c and oof_s_c2c is not None
-        else None
-    )
-    z_c2c_l = (
-        torch.from_numpy(zscore_per_query(oof_s_c2c_learned[valid])).to(device)
-        if use_c2c_learned and oof_s_c2c_learned is not None
-        else None
-    )
-    z_zs = (
-        torch.from_numpy(zscore_per_query(oof_s_zeroshot[valid])).to(device)
-        if use_zeroshot and oof_s_zeroshot is not None
-        else None
-    )
-    z_pop = (
-        torch.from_numpy(zscore_per_query(oof_s_pop[valid])).to(device)
-        if use_pop and oof_s_pop is not None
-        else None
-    )
+    dual_valid = oof_s_dual[valid]
+    z_dual = torch.from_numpy(zscore_per_query(dual_valid)).to(device)
     gt_t = torch.from_numpy(gt_meme_ids[valid].astype(np.int64)).to(device)
+
+    channels = []
+    best_w: Dict[str, float] = {"dual": 1.0}
+    for key, default_val in _AUX_CHANNEL_DEFAULTS:
+        raw = oof_channels.get(key)
+        if raw is not None:
+            mat = np.broadcast_to(raw[None, :], dual_valid.shape) if raw.ndim == 1 else raw[valid]
+            tensor = torch.from_numpy(zscore_per_query(mat)).to(device)
+            channels.append((key, tensor))
+            best_w[key] = float(init_weights.get(key, default_val))
+        else:
+            channels.append((key, None))
+            best_w[key] = 0.0
 
     seen_t: Optional[torch.Tensor] = None
     has_mixed_seen = False
@@ -91,23 +83,6 @@ def calibrate_fusion_weights(
         if bool(sm_valid.any()) and not bool(sm_valid.all()):
             seen_t = torch.from_numpy(sm_valid.astype(bool)).to(device)
             has_mixed_seen = True
-
-    best_w = {
-        "dual": 1.0,
-        "prag": float(init_weights.get("prag", 0.25)) if z_prag is not None else 0.0,
-        "c2c": float(init_weights.get("c2c", 1.0)) if z_c2c is not None else 0.0,
-        "c2c_learned": float(init_weights.get("c2c_learned", 0.50)) if z_c2c_l is not None else 0.0,
-        "zeroshot": float(init_weights.get("zeroshot", 0.25)) if z_zs is not None else 0.0,
-        "pop": float(init_weights.get("pop", 0.40)) if z_pop is not None else 0.0,
-    }
-
-    channels = [
-        ("prag", z_prag),
-        ("c2c", z_c2c),
-        ("c2c_learned", z_c2c_l),
-        ("zeroshot", z_zs),
-        ("pop", z_pop),
-    ]
 
     def eval_weights(w: Dict[str, float]) -> Tuple[float, float, float, float]:
         score = w["dual"] * z_dual

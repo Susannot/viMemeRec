@@ -36,7 +36,7 @@ def generate_error_analysis(
         raise FileNotFoundError(f"OOF predictions not found at {oof_path}. Run scripts/04_train_cv.py first.")
 
     oof = np.load(oof_path)
-    top20 = oof["top20_full"]
+    top20 = oof["top20_m3"] if "top20_m3" in oof.files else oof["top20_full"]
     oof_train_freq = oof["oof_train_freq"]
 
     ordered_cat = catalog_df.sort_values("meme_id").reset_index(drop=True)

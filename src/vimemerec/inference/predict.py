@@ -1,194 +1,39 @@
-"""Exam-day 100-context inference pipeline, 5-fold ensemble, and submission packaging."""
+"""Exam-day inference pipeline with fail-fast preflight, read-only cache isolation, and validation."""
 
 from __future__ import annotations
 
-import io
 import json
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-import torch
-from torch.utils.data import DataLoader
 
 from vimemerec.config import ViMemeConfig
-from vimemerec.data.dataset import (
-    ViMemeDataset,
-    build_catalog_tensors,
-    collate_vimeme_batch,
-)
+from vimemerec.data.dataset import EmbeddingStore
 from vimemerec.data.schemas import (
     FUNCTION_LABELS,
     STANCE_LABELS,
     TARGET_LABELS,
-    build_thread_id,
-    normalize_text,
 )
-from vimemerec.data.splits import load_meme_profiles
-from vimemerec.features.cache import load_embedding_stores
+from vimemerec.features.cache import (
+    load_embedding_stores,
+    siglip_cache_paths,
+    text_cache_paths,
+    vl_cache_paths,
+)
 from vimemerec.features.extract_siglip2 import extract_siglip2_embeddings
 from vimemerec.features.extract_text import extract_text_embeddings
 from vimemerec.features.extract_vl import extract_vl_embeddings
-from vimemerec.features.image_utils import select_torch_dtype_and_device
+from vimemerec.inference.test_loader import load_test_contexts
 from vimemerec.inference.validator import validate_submission_zip
-from vimemerec.models.dual_encoder import PragmaticDualEncoder
-from vimemerec.models.encoding import move_batch_to_device, predict_dual_and_prag
-from vimemerec.models.scoring import (
-    compute_c2c_scores,
-    compute_frozen_context_vectors,
-    compute_pragmatic_scores,
-    compute_zeroshot_vl_scores,
-    fuse_scores,
-    rank_topk_dedup,
-)
-from vimemerec.utils.io import MediaReader, ensure_dir, load_json, save_json, sha256_bytes
+from vimemerec.models.scoring import rank_topk_dedup
+from vimemerec.training.trainer import score_fold_ensemble, verify_fold_checkpoints
+from vimemerec.utils.io import ensure_dir, load_json, save_json
 from vimemerec.utils.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-def _coerce_img_list(val: Any) -> List[str]:
-    if val is None:
-        return []
-    if isinstance(val, float) and np.isnan(val):
-        return []
-    if isinstance(val, list):
-        return [str(x).strip() for x in val if x is not None and str(x).strip()]
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return []
-        if s.startswith("["):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, list):
-                    return [str(x).strip() for x in parsed if str(x).strip()]
-            except Exception:
-                pass
-        return [s]
-    return []
-
-
-def _extract_raw_rows(test_path: Path) -> Tuple[List[Dict[str, Any]], Optional[MediaReader]]:
-    """Load test context rows from .zip, directory, .jsonl, .json, or .csv."""
-    if test_path.is_dir() or test_path.suffix.lower() == ".zip":
-        reader = MediaReader(test_path)
-        cand = reader.find_first_existing(
-            [
-                "contexts.jsonl",
-                "test_contexts.jsonl",
-                "test.jsonl",
-                "contexts.json",
-                "test_contexts.json",
-                "test.json",
-                "contexts.csv",
-                "test.csv",
-            ]
-        )
-        if cand is None:
-            # Fallback to any single jsonl/json file inside
-            all_files = reader.list_files()
-            jsonls = [f for f in all_files if f.endswith(".jsonl") and "target" not in f.lower()]
-            jsons = [f for f in all_files if f.endswith(".json") and "target" not in f.lower()]
-            cand = jsonls[0] if jsonls else (jsons[0] if jsons else None)
-        if cand is None:
-            reader.close()
-            raise FileNotFoundError(f"No contexts.jsonl/json/csv found in {test_path}")
-
-        if cand.endswith(".jsonl"):
-            rows = reader.read_jsonl(cand)
-        elif cand.endswith(".json"):
-            data = json.loads(reader.read_text(cand))
-            rows = data if isinstance(data, list) else data.get("contexts", data.get("data", []))
-        else:
-            rows = pd.read_csv(io.StringIO(reader.read_text(cand))).to_dict(orient="records")
-        return rows, reader
-
-    # Standalone file (.jsonl, .json, .csv)
-    if test_path.suffix.lower() == ".jsonl":
-        rows = [json.loads(l) for l in test_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    elif test_path.suffix.lower() == ".json":
-        data = json.loads(test_path.read_text(encoding="utf-8"))
-        rows = data if isinstance(data, list) else data.get("contexts", data.get("data", []))
-    elif test_path.suffix.lower() == ".csv":
-        rows = pd.read_csv(test_path).to_dict(orient="records")
-    else:
-        raise ValueError(f"Unsupported test file format: {test_path}")
-
-    media_reader = MediaReader(test_path.parent) if test_path.parent.exists() else None
-    return rows, media_reader
-
-
-def load_test_contexts(test_path: str | Path) -> Tuple[pd.DataFrame, List[Dict[str, Any]], Optional[MediaReader]]:
-    """Parse unseen Phase 3 test contexts into standardized query-safe DataFrame + media items."""
-    tpath = Path(test_path)
-    raw_rows, reader = _extract_raw_rows(tpath)
-    logger.info("Loaded %d test context rows from %s", len(raw_rows), tpath)
-
-    sha_to_rel: Dict[str, str] = {}
-    media_items: List[Dict[str, Any]] = []
-
-    def _hash_first_img(img_list: List[str]) -> str:
-        if not img_list or reader is None:
-            return ""
-        rel = img_list[0]
-        if not reader.has_file(rel):
-            logger.warning("Test image %r not found under %s; treating as missing", rel, tpath)
-            return ""
-        data = reader.read_bytes(rel)
-        digest = sha256_bytes(data)
-        if digest not in sha_to_rel:
-            sha_to_rel[digest] = rel
-            media_items.append({"sha256": digest, "relpath": rel})
-        return digest
-
-    records: List[Dict[str, Any]] = []
-    for idx, row in enumerate(raw_rows):
-        cid = row.get("context_id") or row.get("query_id") or row.get("id") or row.get("ctx_id")
-        if cid is None or (isinstance(cid, float) and np.isnan(cid)):
-            cid = f"CTX_{idx+1:03d}"
-        cid_str = str(cid).strip()
-
-        ctx = row.get("context") if isinstance(row.get("context"), dict) else row
-        root_raw = ctx.get("root", ctx.get("root_text", ctx.get("post_text", "")))
-        parent_raw = ctx.get("parent", ctx.get("parent_text", ""))
-        if isinstance(root_raw, float) and np.isnan(root_raw):
-            root_raw = ""
-        if isinstance(parent_raw, float) and np.isnan(parent_raw):
-            parent_raw = ""
-        root_txt = normalize_text(root_raw)
-        parent_txt = normalize_text(parent_raw)
-
-        r_imgs = _coerce_img_list(ctx.get("root_images", ctx.get("root_image", ctx.get("post_image"))))
-        p_imgs = _coerce_img_list(ctx.get("parent_images", ctx.get("parent_image")))
-
-        r_sha = _hash_first_img(r_imgs)
-        p_sha = _hash_first_img(p_imgs)
-        tid = build_thread_id(root_txt, r_sha)
-
-        records.append(
-            {
-                "test_idx": idx,
-                "context_id": cid_str,
-                "thread_id": tid,
-                "root_text": root_txt,
-                "root_img_sha": r_sha,
-                "parent_text": parent_txt,
-                "parent_img_sha": p_sha,
-                "has_root_text": len(root_txt) > 0,
-                "has_root_img": len(r_sha) > 0,
-                "has_parent_text": len(parent_txt) > 0,
-                "has_parent_img": len(p_sha) > 0,
-                "is_reply_to_root": (root_txt == parent_txt) and (r_sha == p_sha),
-                "root_len": len(root_txt),
-                "parent_len": len(parent_txt),
-            }
-        )
-
-    test_df = pd.DataFrame(records)
-    return test_df, media_items, reader
 
 
 def predict_submission(
@@ -199,18 +44,40 @@ def predict_submission(
     include_media_prefix: Optional[bool] = None,
     save_explanations: bool = True,
 ) -> Dict[str, Any]:
-    """Run Exam-Day embedding extraction (test contexts only), 5-fold ensemble, and validation."""
+    """Run Exam-Day embedding extraction (isolated test_cache), verified ensemble, and validation."""
     pdir = Path(cfg.paths.processed_dir)
-    cdir = Path(cfg.paths.cache_dir)
     vdir = Path(cfg.paths.checkpoints_dir) / variant_name
     sdir = ensure_dir(cfg.paths.submissions_dir)
 
+    # 1. Fail-fast preflight checks BEFORE loading any VLM or extracting test features
     catalog_df = pd.read_parquet(pdir / "catalog.parquet")
     occ_df = pd.read_parquet(pdir / "occurrences_a.parquet")
+    base_stores = load_embedding_stores(cfg)
 
+    fold_dirs = sorted(p for p in vdir.glob("fold_*") if (p / "best_model.pt").is_file())
+    weights_file = vdir / "calibrated_weights.json"
+    weights = load_json(weights_file) if weights_file.exists() else dict(cfg.scoring.default_weights)
+    verify_fold_checkpoints(
+        fold_dirs=fold_dirs,
+        train_pool_df=occ_df,
+        stores=base_stores,
+        weights=weights,
+        expected_vl_dim=cfg.features.vl_mrl_dim,
+    )
+    logger.info(
+        "Preflight passed for %d-fold ensemble (%s) with weights=%s",
+        len(fold_dirs),
+        variant_name,
+        weights,
+    )
+
+    # 2. Extract ONLY unseen test hashes into isolated submissions/test_cache (main cache/ stays read-only!)
+    test_cache_dir = ensure_dir(sdir / "test_cache")
     test_df, media_items, test_reader = load_test_contexts(test_path)
     try:
-        # 1. Extract & cache embeddings ONLY for new unseen test context images & texts
+        if len(test_df) == 0:
+            raise ValueError(f"Test context input {test_path} contains 0 rows.")
+
         if media_items and test_reader is not None:
             def _load_test_bytes(item: Dict[str, Any]) -> bytes:
                 return test_reader.read_bytes(str(item["relpath"]))
@@ -218,7 +85,7 @@ def predict_submission(
             extract_vl_embeddings(
                 items=media_items,
                 byte_loader=_load_test_bytes,
-                cache_dir=cdir,
+                cache_dir=test_cache_dir,
                 model_name=cfg.features.vl_model,
                 mrl_dim=cfg.features.vl_mrl_dim,
                 max_image_size=cfg.features.vl_max_image_size,
@@ -226,176 +93,65 @@ def predict_submission(
                 role_tag="context",
                 batch_size=cfg.features.vl_batch_size,
                 checkpoint_every=cfg.features.vl_checkpoint_every,
+                exclude_keys=set(base_stores.vl_ctx.key_to_idx.keys()),
             )
             extract_siglip2_embeddings(
                 items=media_items,
                 byte_loader=_load_test_bytes,
-                cache_dir=cdir,
+                cache_dir=test_cache_dir,
                 model_name=cfg.features.siglip_model,
                 batch_size=cfg.features.siglip_batch_size,
                 checkpoint_every=cfg.features.siglip_checkpoint_every,
+                exclude_keys=set(base_stores.siglip.key_to_idx.keys()),
             )
 
         all_test_texts = test_df["root_text"].tolist() + test_df["parent_text"].tolist()
         extract_text_embeddings(
             texts=all_test_texts,
-            cache_dir=cdir,
+            cache_dir=test_cache_dir,
             model_name=cfg.features.text_model,
             batch_size=cfg.features.text_batch_size,
+            exclude_keys=set(base_stores.text.key_to_idx.keys()),
         )
     finally:
         if test_reader is not None:
             test_reader.close()
 
-    # 2. Load cached stores
-    stores = load_embedding_stores(cfg)
-    vl_ctx_store = stores["vl_ctx"]
-    vl_meme_store = stores["vl_meme"]
-    siglip_store = stores["siglip"]
-    text_store = stores["text"]
-
-    # 3. Discover fold checkpoints and fusion weights
-    fold_dirs = sorted(p for p in vdir.glob("fold_*") if (p / "best_model.pt").exists())
-    if not fold_dirs:
-        raise FileNotFoundError(
-            f"No fold checkpoints found in {vdir}. Run scripts/04_train_cv.py first."
-        )
-    weights_file = vdir / "calibrated_weights.json"
-    weights = load_json(weights_file) if weights_file.exists() else dict(cfg.scoring.default_weights)
-    logger.info("Running %d-fold ensemble (%s) with weights=%s", len(fold_dirs), variant_name, weights)
-
-    test_ds = ViMemeDataset(
-        test_df,
-        vl_ctx_store=vl_ctx_store,
-        siglip_store=siglip_store,
-        text_store=text_store,
-        is_train=False,
+    # 3. Overlay isolated test embeddings strictly in RAM
+    vl_ext_npy, vl_ext_idx = vl_cache_paths(
+        test_cache_dir, cfg.features.vl_model, "context", cfg.features.vl_mrl_dim
     )
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=max(128, len(test_ds)),
-        shuffle=False,
-        num_workers=0,
-        collate_fn=collate_vimeme_batch,
+    sig_ext_npy, sig_ext_idx = siglip_cache_paths(test_cache_dir, cfg.features.siglip_model)
+    txt_ext_npy, txt_ext_idx = text_cache_paths(test_cache_dir, cfg.features.text_model)
+
+    eval_stores = base_stores.with_test_overlays(
+        vl_ctx_ext=EmbeddingStore(vl_ext_npy, vl_ext_idx, default_dim=base_stores.vl_ctx.dim),
+        siglip_ext=EmbeddingStore(sig_ext_npy, sig_ext_idx, default_dim=base_stores.siglip.dim),
+        text_ext=EmbeddingStore(txt_ext_npy, txt_ext_idx, default_dim=base_stores.text.dim),
     )
 
-    test_frozen_vecs = compute_frozen_context_vectors(
-        test_df, vl_ctx_store, siglip_store, text_store
-    )
-    occ_frozen_vecs = compute_frozen_context_vectors(
-        occ_df, vl_ctx_store, siglip_store, text_store
-    )
-    s_zeroshot = (
-        compute_zeroshot_vl_scores(
-            test_df, catalog_df, vl_ctx_store, vl_meme_store, siglip_store
-        )
-        if float(weights.get("zeroshot", 0.0)) != 0.0
-        else None
+    # 4. Score ensemble & select Top-K deduplicated by SHA-256 and submission identifier
+    ensemble_scores, ensemble_prag_probs = score_fold_ensemble(
+        query_df=test_df,
+        train_pool_df=occ_df,
+        catalog_df=catalog_df,
+        stores=eval_stores,
+        fold_dirs=fold_dirs,
+        weights=weights,
+        cfg=cfg,
     )
 
-    device_str, amp_dtype = select_torch_dtype_and_device()
-    device = torch.device(device_str)
-    use_amp = device.type == "cuda"
-
-    n_test = len(test_df)
-    n_memes = len(catalog_df)
-    ensemble_scores = np.zeros((n_test, n_memes), dtype=np.float32)
-    ensemble_prag_probs: Dict[str, np.ndarray] = {}
-
-    for fdir in fold_dirs:
-        fold_idx = int(fdir.name.split("_")[-1])
-        ckpt = torch.load(fdir / "best_model.pt", map_location=device, weights_only=False)
-        model = PragmaticDualEncoder(**ckpt["model_kwargs"]).to(device)
-        model.load_state_dict(ckpt["model_state_dict"])
-
-        meme_profiles = load_meme_profiles(fdir / "meme_profiles.npz")
-        catalog_tensors = move_batch_to_device(
-            build_catalog_tensors(catalog_df, vl_meme_store, siglip_store, meme_profiles),
-            device,
-        )
-
-        s_dual, p_dict, test_e_ctx = predict_dual_and_prag(
-            model,
-            test_loader,
-            catalog_tensors,
-            device=device,
-            amp_dtype=amp_dtype,
-            use_amp=use_amp,
-        )
-        if p_dict is not None:
-            s_prag = compute_pragmatic_scores(p_dict, meme_profiles)
-            for k, arr in p_dict.items():
-                ensemble_prag_probs[k] = ensemble_prag_probs.get(k, np.zeros_like(arr)) + arr / float(len(fold_dirs))
-        else:
-            s_prag = None
-
-        # Compute fold-specific C2C scores against this fold's training occurrences
-        train_mask = (occ_df["fold"] != fold_idx).to_numpy()
-        train_tids_fold = occ_df.loc[train_mask, "thread_id"].astype(str).tolist()
-        train_mids_fold = occ_df.loc[train_mask, "meme_id"].to_numpy(dtype=np.int64)
-        test_tids = test_df["thread_id"].astype(str).tolist()
-
-        s_c2c = (
-            compute_c2c_scores(
-                query_ctx_vecs=test_frozen_vecs,
-                query_thread_ids=test_tids,
-                train_ctx_vecs=occ_frozen_vecs[train_mask],
-                train_thread_ids=train_tids_fold,
-                train_meme_ids=train_mids_fold,
-                n_memes=n_memes,
-                knn_neighbors=cfg.scoring.c2c_knn_neighbors,
-                knn_temp=cfg.scoring.c2c_knn_temp,
-            )
-            if float(weights.get("c2c", 0.0)) != 0.0
-            else None
-        )
-
-        train_e_ctx_path = fdir / "train_e_ctx.npy"
-        if float(weights.get("c2c_learned", 0.0)) != 0.0 and train_e_ctx_path.exists():
-            train_e_ctx = np.load(train_e_ctx_path).astype(np.float32)
-            if len(train_e_ctx) == len(train_mids_fold):
-                s_c2c_learned = compute_c2c_scores(
-                    query_ctx_vecs=test_e_ctx,
-                    query_thread_ids=test_tids,
-                    train_ctx_vecs=train_e_ctx,
-                    train_thread_ids=train_tids_fold,
-                    train_meme_ids=train_mids_fold,
-                    n_memes=n_memes,
-                    knn_neighbors=cfg.scoring.c2c_knn_neighbors,
-                    knn_temp=cfg.scoring.c2c_knn_temp,
-                )
-            else:
-                logger.warning(
-                    "Row mismatch for %s (%d vs %d train rows); skipping s_c2c_learned.",
-                    train_e_ctx_path,
-                    len(train_e_ctx),
-                    len(train_mids_fold),
-                )
-                s_c2c_learned = None
-        else:
-            s_c2c_learned = None
-
-        fold_fused = fuse_scores(
-            s_dual=s_dual,
-            s_prag=s_prag,
-            s_c2c=s_c2c,
-            log_pop=meme_profiles["log_pop"],
-            weights=weights,
-            s_c2c_learned=s_c2c_learned,
-            s_zeroshot=s_zeroshot,
-        )
-        ensemble_scores += fold_fused / float(len(fold_dirs))
-
-    # 4. Select Top-20 strictly deduplicated by SHA-256 and filename
     top_k = int(cfg.scoring.top_k)
-    top20_ids = rank_topk_dedup(ensemble_scores, catalog_df, k=top_k)
-
-    ordered_cat = catalog_df.sort_values("meme_id").reset_index(drop=True)
     use_prefix = (
         cfg.submission.include_media_prefix
         if include_media_prefix is None
         else bool(include_media_prefix)
     )
+    top20_ids = rank_topk_dedup(
+        ensemble_scores, catalog_df, k=top_k, include_media_prefix=use_prefix
+    )
+
+    ordered_cat = catalog_df.sort_values("meme_id").reset_index(drop=True)
     col_key = "meme_relpath" if use_prefix else "meme_filename"
     id_to_name = ordered_cat[col_key].astype(str).tolist()
 

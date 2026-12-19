@@ -13,6 +13,7 @@ from vimemerec.data.schemas import (
     CTX_REQ_LABELS,
     FUNCTION_LABELS,
     STANCE_LABELS,
+    STRUCT_FEAT_DIM,
     TARGET_LABELS,
 )
 
@@ -44,11 +45,12 @@ class ContextEncoder(nn.Module):
         embed_dim: int = 512,
         num_heads: int = 4,
         dropout: float = 0.25,
-        struct_dim: int = 7,
+        struct_dim: int = STRUCT_FEAT_DIM,
         use_pragmatic_head: bool = True,
     ):
         super().__init__()
         self.embed_dim = embed_dim
+        self.struct_dim = struct_dim
         self.use_pragmatic_head = use_pragmatic_head
 
         # 6 tokens: root_vl, root_siglip, root_txt, parent_vl, parent_siglip, parent_txt
@@ -227,6 +229,7 @@ class PragmaticDualEncoder(nn.Module):
         num_heads: int = 4,
         dropout: float = 0.25,
         reply_dropout: float = 0.30,
+        struct_dim: int = STRUCT_FEAT_DIM,
         temperature_init: float = 0.07,
         temperature_min: float = 0.03,
         temperature_max: float = 0.20,
@@ -243,6 +246,7 @@ class PragmaticDualEncoder(nn.Module):
             embed_dim=embed_dim,
             num_heads=num_heads,
             dropout=dropout,
+            struct_dim=struct_dim,
             use_pragmatic_head=use_pragmatic_head,
         )
         self.meme_encoder = MemeEncoder(
@@ -257,6 +261,10 @@ class PragmaticDualEncoder(nn.Module):
         self.log_scale = nn.Parameter(
             torch.tensor(math.log(1.0 / float(temperature_init)), dtype=torch.float32)
         )
+
+    @property
+    def has_pragmatic_head(self) -> bool:
+        return self.context_encoder.use_pragmatic_head
 
     def get_logit_scale(self) -> torch.Tensor:
         return self.log_scale.exp().clamp(

@@ -40,8 +40,6 @@ class FeaturesConfig:
     siglip_checkpoint_every: int = 1000
     text_model: str = "BAAI/bge-m3"
     text_batch_size: int = 128
-    use_optional_ocr: bool = False
-    optional_ocr_backend: str = "qwen25vl"
 
 
 @dataclass

@@ -7,28 +7,24 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-from tqdm import tqdm
 
 from vimemerec.features.cache import (
     dedup_media_items,
     from_pretrained_with_dtype,
     load_embedding_cache,
     release_gpu_memory,
-    save_embedding_cache_atomic,
+    run_batched_extraction,
     vl_cache_paths,
 )
-from vimemerec.features.image_utils import (
+from vimemerec.features.image_utils import load_rgb_image
+from vimemerec.utils.device import (
     get_gpu_vram_gb,
-    load_rgb_image,
     recommended_vl_batch_size,
     select_torch_dtype_and_device,
 )
 from vimemerec.utils.logging import get_logger
 
 logger = get_logger(__name__)
-
-# Backward-compatible alias for external callers
-_vl_cache_paths = vl_cache_paths
 
 
 def _l2_normalize_truncate(arr: np.ndarray, mrl_dim: int) -> np.ndarray:
@@ -41,7 +37,7 @@ def _l2_normalize_truncate(arr: np.ndarray, mrl_dim: int) -> np.ndarray:
 
 
 def _load_vl_backend(model_name: str, device: str, dtype: Any, mrl_dim: int):
-    """Load SentenceTransformer multimodal backend with clean fallback to raw transformers."""
+    """Load SentenceTransformer multimodal backend with VRAM-safe fallback to raw transformers."""
     try:
         from sentence_transformers import SentenceTransformer
 
@@ -58,18 +54,17 @@ def _load_vl_backend(model_name: str, device: str, dtype: Any, mrl_dim: int):
                 **kwargs,
             )
         except TypeError:
-            # Older transformers/sentence-transformers uses torch_dtype or lacks truncate_dim
-            try:
-                st_model = SentenceTransformer(
-                    model_name,
-                    model_kwargs={"torch_dtype": dtype},
-                    **kwargs,
-                )
-            except Exception:
-                st_model = SentenceTransformer(model_name, device=device, trust_remote_code=True)
+            # Older transformers/sentence-transformers uses torch_dtype or lacks truncate_dim.
+            # Never fall back to bare float32 without dtype on 8B models (would OOM 16-24 GB GPUs).
+            st_model = SentenceTransformer(
+                model_name,
+                model_kwargs={"torch_dtype": dtype},
+                **kwargs,
+            )
         logger.info("Loaded %s via SentenceTransformer (dtype=%s)", model_name, dtype)
         return ("sentence_transformers", st_model)
     except Exception as st_err:
+        release_gpu_memory()
         logger.warning(
             "SentenceTransformer backend failed for %s (%s); falling back to AutoProcessor + AutoModel",
             model_name,
@@ -165,7 +160,6 @@ def _encode_batch_transformers(
             hidden = outputs.hidden_states[-1]
         else:
             hidden = outputs.last_hidden_state
-        # Left-padded sequence: last non-padding token is at index -1
         attn = inputs.get("attention_mask")
         if attn is not None and getattr(processor.tokenizer, "padding_side", "left") == "right":
             last_idx = attn.sum(dim=1) - 1
@@ -187,12 +181,13 @@ def extract_vl_embeddings(
     batch_size: Optional[int] = None,
     checkpoint_every: int = 500,
     limit: Optional[int] = None,
+    exclude_keys: Optional[set[str]] = None,
 ) -> Tuple[Path, Path]:
     """Extract and atomically cache VLM embeddings keyed by item['sha256']."""
     npy_path, idx_path = vl_cache_paths(cache_dir, model_name, role_tag, mrl_dim)
     existing_vecs, key_to_idx = load_embedding_cache(npy_path, idx_path)
 
-    unique_items = dedup_media_items(items, limit=limit)
+    unique_items = dedup_media_items(items, limit=limit, exclude_keys=exclude_keys)
     pending = [it for it in unique_items if str(it["sha256"]) not in key_to_idx]
     logger.info(
         "[VL:%s] total=%d, cached=%d, pending=%d (model=%s, mrl_dim=%d)",
@@ -218,41 +213,29 @@ def extract_vl_embeddings(
 
     backend_type, backend_obj = _load_vl_backend(model_name, device=device, dtype=dtype, mrl_dim=mrl_dim)
 
-    chunks: List[np.ndarray] = [existing_vecs] if existing_vecs is not None and len(existing_vecs) > 0 else []
-    new_since_ckpt = 0
+    def _encode_chunk(batch_items: Sequence[Dict[str, Any]]) -> np.ndarray:
+        pil_batch = [load_rgb_image(byte_loader(it), max_size=max_image_size) for it in batch_items]
+        if backend_type == "sentence_transformers":
+            return _encode_batch_st(backend_obj, pil_batch, prompt=prompt, mrl_dim=mrl_dim)
+        return _encode_batch_transformers(
+            backend_obj[0], backend_obj[1], pil_batch, prompt=prompt, mrl_dim=mrl_dim, device=device
+        )
 
     try:
-        for start in tqdm(range(0, len(pending), bs), desc=f"VL[{role_tag}]", unit="batch"):
-            batch_items = pending[start : start + bs]
-            pil_batch = [
-                load_rgb_image(byte_loader(it), max_size=max_image_size)
-                for it in batch_items
-            ]
-            if backend_type == "sentence_transformers":
-                emb = _encode_batch_st(backend_obj, pil_batch, prompt=prompt, mrl_dim=mrl_dim)
-            else:
-                proc, mdl = backend_obj
-                emb = _encode_batch_transformers(
-                    proc, mdl, pil_batch, prompt=prompt, mrl_dim=mrl_dim, device=device
-                )
-
-            base_idx = sum(len(c) for c in chunks)
-            for offset, it in enumerate(batch_items):
-                key_to_idx[str(it["sha256"])] = base_idx + offset
-            chunks.append(emb)
-            new_since_ckpt += len(batch_items)
-
-            if new_since_ckpt >= checkpoint_every:
-                merged = np.concatenate(chunks, axis=0)
-                save_embedding_cache_atomic(npy_path, idx_path, merged, key_to_idx)
-                chunks = [merged]
-                new_since_ckpt = 0
-
-        if new_since_ckpt > 0 or not npy_path.exists():
-            merged = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, mrl_dim), dtype=np.float16)
-            save_embedding_cache_atomic(npy_path, idx_path, merged, key_to_idx)
+        run_batched_extraction(
+            pending=pending,
+            batch_size=bs,
+            desc=f"VL[{role_tag}]",
+            encode_batch_fn=_encode_chunk,
+            existing_vecs=existing_vecs,
+            key_to_idx=key_to_idx,
+            npy_path=npy_path,
+            idx_path=idx_path,
+            checkpoint_every=checkpoint_every,
+            default_dim=mrl_dim,
+        )
     finally:
-        del backend_obj
+        backend_obj = None
         release_gpu_memory()
 
     logger.info("[VL:%s] Finished caching %d embeddings -> %s", role_tag, len(key_to_idx), npy_path)

@@ -8,8 +8,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from vimemerec.data.dataset import EmbeddingStore
-from vimemerec.utils.io import sha256_text
+from vimemerec.data.dataset import lookup_context_modalities
+from vimemerec.data.splits import MemeProfiles
+from vimemerec.features.cache import EmbeddingStores
 
 
 def _l2_norm_rows(arr: np.ndarray) -> np.ndarray:
@@ -20,31 +21,16 @@ def _l2_norm_rows(arr: np.ndarray) -> np.ndarray:
 
 def compute_frozen_context_vectors(
     df: pd.DataFrame,
-    vl_ctx_store: EmbeddingStore,
-    siglip_store: EmbeddingStore,
-    text_store: EmbeddingStore,
+    stores: EmbeddingStores,
     vl_weight: float = 1.0,
     siglip_weight: float = 0.6,
     text_weight: float = 0.8,
 ) -> np.ndarray:
     """Build L2-normalized concatenated frozen context representation for B1/B2/s_c2c."""
-    root_img_shas = [str(x or "") for x in df["root_img_sha"].tolist()]
-    parent_img_shas = [str(x or "") for x in df["parent_img_sha"].tolist()]
-    root_txt_shas = [
-        sha256_text(str(t)) if str(t or "").strip() else ""
-        for t in df["root_text"].tolist()
-    ]
-    parent_txt_shas = [
-        sha256_text(str(t)) if str(t or "").strip() else ""
-        for t in df["parent_text"].tolist()
-    ]
-
-    r_vl, _ = vl_ctx_store.batch_lookup_keys(root_img_shas)
-    p_vl, _ = vl_ctx_store.batch_lookup_keys(parent_img_shas)
-    r_sig, _ = siglip_store.batch_lookup_keys(root_img_shas)
-    p_sig, _ = siglip_store.batch_lookup_keys(parent_img_shas)
-    r_txt, _ = text_store.batch_lookup_keys(root_txt_shas)
-    p_txt, _ = text_store.batch_lookup_keys(parent_txt_shas)
+    looked = lookup_context_modalities(df, stores)
+    r_vl, p_vl = looked["root_vl"], looked["parent_vl"]
+    r_sig, p_sig = looked["root_siglip"], looked["parent_siglip"]
+    r_txt, p_txt = looked["root_txt"], looked["parent_txt"]
 
     vl_comb = _l2_norm_rows(r_vl + 0.7 * p_vl) * float(vl_weight)
     sig_comb = _l2_norm_rows(r_sig + 0.7 * p_sig) * float(siglip_weight)
@@ -64,28 +50,19 @@ def compute_frozen_context_vectors(
 def compute_zeroshot_vl_scores(
     df: pd.DataFrame,
     catalog_df: pd.DataFrame,
-    vl_ctx_store: EmbeddingStore,
-    vl_meme_store: EmbeddingStore,
-    siglip_store: EmbeddingStore,
+    stores: EmbeddingStores,
     vl_weight: float = 0.7,
     siglip_weight: float = 0.3,
 ) -> np.ndarray:
     """Zero-shot multimodal similarity (B1 baseline & s_zeroshot channel) in VL + SigLIP2 spaces."""
     ordered = catalog_df.sort_values("meme_id").reset_index(drop=True)
     meme_shas = ordered["sha256"].astype(str).tolist()
-    meme_vl, _ = vl_meme_store.batch_lookup_keys(meme_shas)
-    meme_sig, _ = siglip_store.batch_lookup_keys(meme_shas)
+    meme_vl, _ = stores.vl_meme.batch_lookup_keys(meme_shas)
+    meme_sig, _ = stores.siglip.batch_lookup_keys(meme_shas)
 
-    root_shas = [str(x or "") for x in df["root_img_sha"].tolist()]
-    parent_shas = [str(x or "") for x in df["parent_img_sha"].tolist()]
-
-    r_vl, _ = vl_ctx_store.batch_lookup_keys(root_shas)
-    p_vl, _ = vl_ctx_store.batch_lookup_keys(parent_shas)
-    q_vl = _l2_norm_rows(r_vl + 0.7 * p_vl)
-
-    r_sig, _ = siglip_store.batch_lookup_keys(root_shas)
-    p_sig, _ = siglip_store.batch_lookup_keys(parent_shas)
-    q_sig = _l2_norm_rows(r_sig + 0.7 * p_sig)
+    looked = lookup_context_modalities(df, stores)
+    q_vl = _l2_norm_rows(looked["root_vl"] + 0.7 * looked["parent_vl"])
+    q_sig = _l2_norm_rows(looked["root_siglip"] + 0.7 * looked["parent_siglip"])
 
     s_vl = q_vl @ meme_vl.T
     s_sig = q_sig @ meme_sig.T
@@ -168,21 +145,17 @@ def compute_c2c_scores(
 
 def compute_pragmatic_scores(
     prag_probs: Dict[str, np.ndarray],
-    meme_profiles: Dict[str, np.ndarray],
+    meme_profiles: MemeProfiles,
 ) -> np.ndarray:
     """Compute PMI / log-lift pragmatic compatibility [N_q, N_memes] across Target, Stance, Function."""
     dims = ("target", "stance", "function")
-    has_priors = all(f"prag_prior_{d}" in meme_profiles for d in dims)
     eps = 1e-4
 
     acc: Optional[np.ndarray] = None
     for dim in dims:
-        prof = meme_profiles[f"prag_{dim}"]
-        if has_priors:
-            prior = meme_profiles[f"prag_prior_{dim}"][None, :]
-            mat = np.log((prof + eps) / (prior + eps))
-        else:
-            mat = prof
+        prof = meme_profiles.prag_matrix(dim)
+        prior = meme_profiles.prag_prior(dim)[None, :]
+        mat = np.log((prof + eps) / (prior + eps))
         term = prag_probs[dim] @ mat.T
         acc = term if acc is None else (acc + term)
     assert acc is not None
@@ -199,34 +172,24 @@ def zscore_per_query(mat: np.ndarray) -> np.ndarray:
 
 
 def fuse_scores(
-    s_dual: np.ndarray,
-    s_prag: Optional[np.ndarray],
-    s_c2c: Optional[np.ndarray],
-    log_pop: Optional[np.ndarray],
+    channels: Dict[str, Optional[np.ndarray]],
     weights: Dict[str, float],
-    s_c2c_learned: Optional[np.ndarray] = None,
-    s_zeroshot: Optional[np.ndarray] = None,
-    z_pop: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Combine normalized scoring channels into final ranking score matrix [N_q, N_memes]."""
-    total = float(weights.get("dual", 1.0)) * zscore_per_query(s_dual)
-    for key, scores in (
-        ("prag", s_prag),
-        ("c2c", s_c2c),
-        ("c2c_learned", s_c2c_learned),
-        ("zeroshot", s_zeroshot),
-    ):
-        w = float(weights.get(key, 0.0))
-        if scores is not None and w != 0.0:
-            total = total + w * zscore_per_query(scores)
+    s_dual = channels.get("dual")
+    if s_dual is None:
+        raise ValueError("fuse_scores requires channels['dual'] to be present.")
 
-    w_pop = float(weights.get("pop", 0.0))
-    if w_pop != 0.0:
-        if z_pop is not None:
-            total = total + w_pop * z_pop
-        elif log_pop is not None:
-            pop_mat = np.broadcast_to(log_pop[None, :], total.shape)
-            total = total + w_pop * zscore_per_query(pop_mat)
+    shape = s_dual.shape
+    total = np.zeros(shape, dtype=np.float32)
+    for key, arr in channels.items():
+        if arr is None:
+            continue
+        w = float(weights.get(key, 1.0 if key == "dual" else 0.0))
+        if w == 0.0:
+            continue
+        mat = np.broadcast_to(arr[None, :], shape) if arr.ndim == 1 else arr
+        total = total + w * zscore_per_query(mat)
     return total.astype(np.float32)
 
 
@@ -234,11 +197,13 @@ def rank_topk_dedup(
     scores: np.ndarray,
     catalog_df: pd.DataFrame,
     k: int = 20,
+    include_media_prefix: bool = False,
 ) -> np.ndarray:
-    """Select Top-K unique meme_ids per query enforcing unique sha256 and unique filename."""
+    """Select Top-K unique meme_ids per query enforcing unique sha256 and unique submission identifier."""
     ordered = catalog_df.sort_values("meme_id").reset_index(drop=True)
+    col_key = "meme_relpath" if include_media_prefix else "meme_filename"
     shas = ordered["sha256"].astype(str).tolist()
-    names = ordered["meme_filename"].astype(str).tolist()
+    names = ordered[col_key].astype(str).tolist()
 
     n_q = scores.shape[0]
     out = np.zeros((n_q, k), dtype=np.int64)

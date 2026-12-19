@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Iterable, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
 
@@ -14,7 +14,7 @@ from vimemerec.features.cache import (
     save_embedding_cache_atomic,
     text_cache_paths,
 )
-from vimemerec.features.image_utils import select_torch_dtype_and_device
+from vimemerec.utils.device import select_torch_dtype_and_device
 from vimemerec.utils.io import sha256_text
 from vimemerec.utils.logging import get_logger
 
@@ -26,10 +26,12 @@ def extract_text_embeddings(
     cache_dir: str | Path,
     model_name: str = "BAAI/bge-m3",
     batch_size: int = 128,
+    exclude_keys: Optional[set[str]] = None,
 ) -> Tuple[Path, Path]:
     """Encode unique non-empty normalized texts via BGE-M3 and cache as fp16 .npy."""
     npy_path, idx_path = text_cache_paths(cache_dir, model_name)
     existing_vecs, key_to_idx = load_embedding_cache(npy_path, idx_path)
+    excluded = exclude_keys or set()
 
     sha_to_text: Dict[str, str] = {}
     for raw in texts:
@@ -37,7 +39,7 @@ def extract_text_embeddings(
         if not norm:
             continue
         h = sha256_text(norm)
-        if h not in key_to_idx and h not in sha_to_text:
+        if h not in key_to_idx and h not in excluded and h not in sha_to_text:
             sha_to_text[h] = norm
 
     pending_shas = sorted(sha_to_text.keys())
@@ -60,7 +62,14 @@ def extract_text_embeddings(
             model_kwargs={"dtype": dtype} if device == "cuda" else {},
         )
     except TypeError:
-        model = SentenceTransformer(model_name, device=device)
+        try:
+            model = SentenceTransformer(
+                model_name,
+                device=device,
+                model_kwargs={"torch_dtype": dtype} if device == "cuda" else {},
+            )
+        except Exception:
+            model = SentenceTransformer(model_name, device=device)
 
     pending_texts = [sha_to_text[h] for h in pending_shas]
     try:
@@ -72,7 +81,7 @@ def extract_text_embeddings(
             show_progress_bar=True,
         ).astype(np.float16)
     finally:
-        del model
+        model = None
         release_gpu_memory()
 
     base_idx = len(existing_vecs) if existing_vecs is not None else 0

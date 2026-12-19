@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Sequence
 
 
@@ -19,6 +21,12 @@ def run_cli_step(
         cmd.extend(extra_args)
     if overrides:
         cmd.extend(["--override", *overrides])
+
+    env = os.environ.copy()
+    src_path = str((Path.cwd() / "src").resolve())
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
+
     print("Running:", " ".join(cmd), flush=True)
     proc = subprocess.Popen(
         cmd,
@@ -26,6 +34,7 @@ def run_cli_step(
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        env=env,
     )
     assert proc.stdout is not None
     for line in proc.stdout:

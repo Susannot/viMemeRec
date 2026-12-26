@@ -35,9 +35,6 @@ Hệ thống đề xuất meme phản hồi theo ngữ cảnh hội thoại ti�
 ```text
 viMemeRec/
 ├── configs/default.yaml              # Cấu hình toàn pipeline & siêu tham số (v2.1)
-├── docs/
-│   ├── DEVELOPMENT_LOG.md            # Nhật ký phát triển, sai khác thực tế (v1->v2->v2.1) & Oral Defense Q&A
-│   └── FINAL_REPORT.md               # Báo cáo tổng kết 6 mục theo Section 8 của Detail_Final_KHDL.pdf
 ├── src/vimemerec/
 │   ├── config.py                     # Load YAML + dotted CLI overrides
 │   ├── utils/                        # io.py (MediaReader), device.py, colab.py, logging.py
@@ -82,8 +79,3 @@ python scripts/05_eval_context_b.py --config configs/default.yaml
 python scripts/06_predict_submission.py --config configs/default.yaml \
   --test-path /content/drive/MyDrive/ViMemeData/test_contexts.zip
 ```
-
-## Tài liệu Báo cáo & Vấn đáp
-
-- Báo cáo tổng kết đầy đủ 6 phần (chuẩn Mục 8 `Detail_Final_KHDL.pdf`): [docs/FINAL_REPORT.md](docs/FINAL_REPORT.md).
-- Nhật ký phát triển, bảng đối chứng v1 → v2 → v2.1 và hướng dẫn Oral Defense: [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md).

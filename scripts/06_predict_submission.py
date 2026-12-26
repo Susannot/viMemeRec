@@ -78,6 +78,12 @@ def main() -> None:
         action="store_true",
         help="Rehearse Exam Day using 100 anonymized queries from context_B (strips reply/labels/meme).",
     )
+    parser.add_argument(
+        "--reply-weight",
+        type=float,
+        default=0.85,
+        help="Weight for gated BGE-M3 reply_text matching channel when present in test data (0 disables).",
+    )
     parser.add_argument("--override", nargs="*", default=[], help="Dotted key=value overrides.")
     args = parser.parse_args()
 
@@ -100,6 +106,7 @@ def main() -> None:
         variant_name=args.variant_name,
         include_media_prefix=include_prefix,
         save_explanations=True,
+        reply_weight=args.reply_weight,
     )
 
 

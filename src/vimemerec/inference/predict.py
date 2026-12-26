@@ -28,7 +28,7 @@ from vimemerec.features.extract_text import extract_text_embeddings
 from vimemerec.features.extract_vl import extract_vl_embeddings
 from vimemerec.inference.test_loader import load_external_meme_catalog, load_test_contexts
 from vimemerec.inference.validator import validate_submission_zip
-from vimemerec.models.scoring import rank_topk_dedup
+from vimemerec.models.scoring import compute_reply_match_scores, rank_topk_dedup
 from vimemerec.training.trainer import score_fold_ensemble, verify_fold_checkpoints
 from vimemerec.utils.io import ensure_dir, load_json, save_json
 from vimemerec.utils.logging import get_logger
@@ -43,6 +43,7 @@ def predict_submission(
     variant_name: str = "M3_full_system",
     include_media_prefix: Optional[bool] = None,
     save_explanations: bool = True,
+    reply_weight: float = 0.85,
 ) -> Dict[str, Any]:
     """Run Exam-Day embedding extraction (isolated test_cache), verified ensemble, and validation."""
     pdir = Path(cfg.paths.processed_dir)
@@ -109,6 +110,8 @@ def predict_submission(
             )
 
         all_test_texts = test_df["root_text"].tolist() + test_df["parent_text"].tolist()
+        if "query_reply_text" in test_df.columns:
+            all_test_texts += test_df["query_reply_text"].tolist()
         extract_text_embeddings(
             texts=all_test_texts,
             cache_dir=test_cache_dir,
@@ -143,6 +146,23 @@ def predict_submission(
         weights=weights,
         cfg=cfg,
     )
+
+    reply_gates = np.zeros(len(test_df), dtype=np.float32)
+    if float(reply_weight) != 0.0 and "query_reply_text" in test_df.columns:
+        s_reply_boost, reply_gates = compute_reply_match_scores(
+            query_df=test_df,
+            train_pool_df=occ_df,
+            n_memes=len(catalog_df),
+            stores=eval_stores,
+        )
+        ensemble_scores = ensemble_scores + float(reply_weight) * s_reply_boost
+        logger.info(
+            "Applied BGE-M3 reply_text channel (weight=%.2f): %d/%d rows non-empty, %d active after sim gate",
+            float(reply_weight),
+            int((test_df["query_reply_text"].astype(str).str.strip() != "").sum()),
+            len(test_df),
+            int((reply_gates > 0.0).sum()),
+        )
 
     submit_catalog_df = catalog_df.copy()
     allowed_fnames: Optional[set[str]] = None
@@ -237,6 +257,7 @@ def predict_submission(
     )
     if ext_catalog is not None:
         val_report["mapped_to_meme_catalog"] = True
+    val_report["reply_text_active_contexts"] = int((reply_gates > 0.0).sum())
     logger.info("Submission validated: %s", json.dumps(val_report))
 
     if save_explanations:
@@ -246,6 +267,8 @@ def predict_submission(
                 "context_id": row["context_id"],
                 "root_text": row["root_text"],
                 "parent_text": row["parent_text"],
+                "reply_text": row.get("query_reply_text", ""),
+                "reply_gate": round(float(reply_gates[i]), 3),
                 "top5_memes": ";".join(id_to_name[int(m)] for m in top20_ids[i, :5]),
             }
             if "target" in ensemble_prag_probs:

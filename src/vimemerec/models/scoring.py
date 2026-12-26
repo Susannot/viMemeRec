@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -11,6 +11,7 @@ import torch
 from vimemerec.data.dataset import lookup_context_modalities
 from vimemerec.data.splits import MemeProfiles
 from vimemerec.features.cache import EmbeddingStores
+from vimemerec.utils.io import sha256_text
 
 
 def _l2_norm_rows(arr: np.ndarray) -> np.ndarray:
@@ -169,6 +170,87 @@ def zscore_per_query(mat: np.ndarray) -> np.ndarray:
     mean = mat.mean(axis=1, keepdims=True)
     std = mat.std(axis=1, keepdims=True)
     return ((mat - mean) / np.maximum(std, 1e-6)).astype(np.float32)
+
+
+def compute_reply_match_scores(
+    query_df: pd.DataFrame,
+    train_pool_df: pd.DataFrame,
+    n_memes: int,
+    stores: EmbeddingStores,
+    knn_neighbors: int = 60,
+    knn_temp: float = 0.07,
+    max_sim_weight: float = 0.25,
+    gate_low: float = 0.50,
+    gate_high: float = 0.75,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Gated BGE-M3 reply_text matching (reply-to-reply softmax kNN + meme reply centroid)."""
+    n_q = len(query_df)
+    zeros = np.zeros((n_q, n_memes), dtype=np.float32)
+    zeros_gate = np.zeros(n_q, dtype=np.float32)
+    if n_q == 0 or "query_reply_text" not in query_df.columns or "reply_text" not in train_pool_df.columns:
+        return zeros, zeros_gate
+
+    q_shas = [
+        sha256_text(str(t or "").strip()) if str(t or "").strip() else ""
+        for t in query_df["query_reply_text"].tolist()
+    ]
+    q_vecs, q_mask = stores.text.batch_lookup_keys(q_shas)
+    if float(q_mask.sum()) <= 0.0:
+        return zeros, zeros_gate
+    q_vecs = _l2_norm_rows(q_vecs) * q_mask[:, None]
+
+    tr_vecs_list: List[np.ndarray] = []
+    tr_mids_list: List[int] = []
+    tr_tids_list: List[str] = []
+    for rep_raw, mid_raw, tid_raw in zip(
+        train_pool_df["reply_text"].tolist(),
+        train_pool_df["meme_id"].tolist(),
+        train_pool_df["thread_id"].tolist(),
+    ):
+        rep = str(rep_raw or "").strip()
+        if not rep:
+            continue
+        vec, present = stores.text.get_by_key(sha256_text(rep))
+        if present > 0.0:
+            tr_vecs_list.append(vec)
+            tr_mids_list.append(int(mid_raw))
+            tr_tids_list.append(str(tid_raw))
+    if not tr_vecs_list:
+        return zeros, zeros_gate
+
+    tr_vecs = _l2_norm_rows(np.stack(tr_vecs_list, axis=0))
+    tr_mids = np.asarray(tr_mids_list, dtype=np.int64)
+
+    raw_sim = q_vecs @ tr_vecs.T
+    top1_sim = raw_sim.max(axis=1)
+    gates = np.clip((top1_sim - float(gate_low)) / max(float(gate_high - gate_low), 1e-6), 0.0, 1.0)
+    gates = (gates * q_mask).astype(np.float32)
+
+    s_rep_knn = compute_c2c_scores(
+        query_ctx_vecs=q_vecs,
+        query_thread_ids=query_df["thread_id"].astype(str).tolist(),
+        train_ctx_vecs=tr_vecs,
+        train_thread_ids=tr_tids_list,
+        train_meme_ids=tr_mids,
+        n_memes=n_memes,
+        knn_neighbors=knn_neighbors,
+        knn_temp=knn_temp,
+        max_sim_weight=max_sim_weight,
+    )
+
+    cent_sum = np.zeros((n_memes, tr_vecs.shape[1]), dtype=np.float32)
+    cent_cnt = np.zeros(n_memes, dtype=np.float32)
+    np.add.at(cent_sum, tr_mids, tr_vecs)
+    np.add.at(cent_cnt, tr_mids, 1.0)
+    valid = cent_cnt > 0.0
+    centroids = np.zeros_like(cent_sum)
+    if np.any(valid):
+        centroids[valid] = _l2_norm_rows(cent_sum[valid] / cent_cnt[valid, None])
+    s_rep_cent = (q_vecs @ centroids.T).astype(np.float32)
+
+    s_comb = 0.65 * zscore_per_query(s_rep_knn) + 0.35 * zscore_per_query(s_rep_cent)
+    s_gated = (s_comb * gates[:, None]).astype(np.float32)
+    return s_gated, gates
 
 
 def fuse_scores(

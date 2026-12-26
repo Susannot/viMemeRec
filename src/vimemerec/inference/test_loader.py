@@ -340,6 +340,7 @@ def load_test_contexts(
 
         root_txt = merge_text_and_ocr(root_base, root_ocr)
         parent_txt = merge_text_and_ocr(parent_base, parent_ocr)
+        reply_txt = _extract_first_text(sources, ("reply_text", "reply"))
 
         r_imgs = _extract_first_imgs(sources, ("root_images", "root_image", "post_images", "post_image"))
         p_imgs = _extract_first_imgs(sources, ("parent_images", "parent_image"))
@@ -373,6 +374,7 @@ def load_test_contexts(
                 "parent_text": parent_txt,
                 "parent_img_sha": p_shas[0] if p_shas else "",
                 "parent_img_shas": p_shas,
+                "query_reply_text": reply_txt,
                 **flags,
             }
         )

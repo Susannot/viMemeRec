@@ -94,8 +94,12 @@ def _extract_raw_rows(test_path: Path) -> Tuple[List[Dict[str, Any]], Optional[M
         cand = reader.find_first_existing(_MANIFEST_CANDIDATES)
         if cand is None:
             all_files = reader.list_files()
+            ignored_tokens = ("target", "context_images", "meme_catalog", "sample_submission")
             for ext in (".jsonl", ".json", ".parquet", ".csv"):
-                matches = [f for f in all_files if f.lower().endswith(ext) and "target" not in f.lower()]
+                matches = [
+                    f for f in all_files
+                    if f.lower().endswith(ext) and not any(tok in f.lower() for tok in ignored_tokens)
+                ]
                 if matches:
                     cand = matches[0]
                     break
@@ -195,6 +199,91 @@ def _extract_raw_depth(sources: Sequence[Dict[str, Any]]) -> Any:
     return None
 
 
+def _load_context_images_table(
+    reader: Optional[MediaReader],
+) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """Load optional context_images.csv join table mapping context_id -> root/parent image paths."""
+    if reader is None:
+        return {}, {}
+    img_csv = reader.find_first_existing(["context_images.csv"])
+    if img_csv is None:
+        return {}, {}
+
+    df = pd.read_csv(
+        io.StringIO(reader.read_text(img_csv)), dtype=str, keep_default_na=False
+    )
+    if df.empty or "context_id" not in df.columns or "image_path" not in df.columns:
+        return {}, {}
+
+    root_tmp: Dict[str, List[Tuple[int, str]]] = {}
+    parent_tmp: Dict[str, List[Tuple[int, str]]] = {}
+    for _, r in df.iterrows():
+        cid = str(r.get("context_id", "")).strip()
+        path = str(r.get("image_path", "")).strip()
+        if not cid or not path:
+            continue
+        role = str(r.get("role", "root")).strip().lower()
+        idx_raw = str(r.get("image_index", "0")).strip()
+        try:
+            idx_num = int(idx_raw)
+        except ValueError:
+            idx_num = 0
+        if role in ("root", "post"):
+            root_tmp.setdefault(cid, []).append((idx_num, path))
+        elif role == "parent":
+            parent_tmp.setdefault(cid, []).append((idx_num, path))
+
+    root_map = {k: [p for _, p in sorted(v, key=lambda x: (x[0], x[1]))] for k, v in root_tmp.items()}
+    parent_map = {k: [p for _, p in sorted(v, key=lambda x: (x[0], x[1]))] for k, v in parent_tmp.items()}
+    logger.info(
+        "Loaded %s: root images for %d contexts, parent images for %d contexts",
+        img_csv,
+        len(root_map),
+        len(parent_map),
+    )
+    return root_map, parent_map
+
+
+def load_external_meme_catalog(
+    reader: Optional[MediaReader],
+) -> Optional[Tuple[Dict[str, str], set[str]]]:
+    """Load optional meme_catalog.csv mapping sha256 -> official submission filename."""
+    if reader is None:
+        return None
+    cat_csv = reader.find_first_existing(["meme_catalog.csv"])
+    if cat_csv is None:
+        return None
+
+    df = pd.read_csv(
+        io.StringIO(reader.read_text(cat_csv)), dtype=str, keep_default_na=False
+    )
+    if df.empty or "meme_id" not in df.columns or "meme_filename" not in df.columns:
+        return None
+
+    allowed_filenames: set[str] = set()
+    sha_to_fname: Dict[str, str] = {}
+    for _, r in df.iterrows():
+        raw_mid = str(r.get("meme_id", "")).strip().lower()
+        fname = str(r.get("meme_filename", "")).strip()
+        if not raw_mid or not fname:
+            continue
+        sha = raw_mid[2:] if raw_mid.startswith("m_") else raw_mid
+        allowed_filenames.add(fname)
+        # Prefer m_* filename format to match sample_submission.csv deterministically
+        if sha not in sha_to_fname:
+            sha_to_fname[sha] = fname
+        elif not sha_to_fname[sha].startswith("m_") and fname.startswith("m_"):
+            sha_to_fname[sha] = fname
+
+    logger.info(
+        "Loaded %s: %d allowed filenames across %d unique SHA-256 IDs",
+        cat_csv,
+        len(allowed_filenames),
+        len(sha_to_fname),
+    )
+    return sha_to_fname, allowed_filenames
+
+
 def load_test_contexts(
     test_path: str | Path,
 ) -> Tuple[pd.DataFrame, List[Dict[str, Any]], Optional[MediaReader]]:
@@ -202,6 +291,8 @@ def load_test_contexts(
     tpath = Path(test_path)
     raw_rows, reader = _extract_raw_rows(tpath)
     logger.info("Loaded %d test context rows from %s", len(raw_rows), tpath)
+
+    root_img_map, parent_img_map = _load_context_images_table(reader)
 
     sha_to_rel: Dict[str, str] = {}
     media_items: List[Dict[str, Any]] = []
@@ -252,6 +343,10 @@ def load_test_contexts(
 
         r_imgs = _extract_first_imgs(sources, ("root_images", "root_image", "post_images", "post_image"))
         p_imgs = _extract_first_imgs(sources, ("parent_images", "parent_image"))
+        if not r_imgs and cid_str in root_img_map:
+            r_imgs = root_img_map[cid_str]
+        if not p_imgs and cid_str in parent_img_map:
+            p_imgs = parent_img_map[cid_str]
 
         r_shas = _hash_all_imgs(r_imgs)
         p_shas = _hash_all_imgs(p_imgs)

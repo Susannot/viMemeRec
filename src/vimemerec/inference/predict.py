@@ -26,7 +26,7 @@ from vimemerec.features.cache import (
 from vimemerec.features.extract_siglip2 import extract_siglip2_embeddings
 from vimemerec.features.extract_text import extract_text_embeddings
 from vimemerec.features.extract_vl import extract_vl_embeddings
-from vimemerec.inference.test_loader import load_test_contexts
+from vimemerec.inference.test_loader import load_external_meme_catalog, load_test_contexts
 from vimemerec.inference.validator import validate_submission_zip
 from vimemerec.models.scoring import rank_topk_dedup
 from vimemerec.training.trainer import score_fold_ensemble, verify_fold_checkpoints
@@ -74,9 +74,12 @@ def predict_submission(
     # 2. Extract ONLY unseen test hashes into isolated submissions/test_cache (main cache/ stays read-only!)
     test_cache_dir = ensure_dir(sdir / "test_cache")
     test_df, media_items, test_reader = load_test_contexts(test_path)
+    ext_catalog = None
     try:
         if len(test_df) == 0:
             raise ValueError(f"Test context input {test_path} contains 0 rows.")
+
+        ext_catalog = load_external_meme_catalog(test_reader)
 
         if media_items and test_reader is not None:
             def _load_test_bytes(item: Dict[str, Any]) -> bytes:
@@ -130,7 +133,7 @@ def predict_submission(
         text_ext=EmbeddingStore(txt_ext_npy, txt_ext_idx, default_dim=base_stores.text.dim),
     )
 
-    # 4. Score ensemble & select Top-K deduplicated by SHA-256 and submission identifier
+    # 4. Score ensemble & optionally remap filenames to external meme_catalog.csv via SHA-256
     ensemble_scores, ensemble_prag_probs = score_fold_ensemble(
         query_df=test_df,
         train_pool_df=occ_df,
@@ -141,6 +144,47 @@ def predict_submission(
         cfg=cfg,
     )
 
+    submit_catalog_df = catalog_df.copy()
+    allowed_fnames: Optional[set[str]] = None
+    if ext_catalog is not None:
+        sha_to_official, allowed_fnames = ext_catalog
+        new_fnames: List[str] = []
+        new_relpaths: List[str] = []
+        unmapped_ids: List[int] = []
+        mapped_cnt = 0
+        kept_cnt = 0
+        for _, r in submit_catalog_df.iterrows():
+            orig_fn = str(r["meme_filename"]).strip()
+            orig_rel = str(r["meme_relpath"])
+            sha = str(r["sha256"]).strip().lower()
+            if orig_fn in allowed_fnames:
+                new_fnames.append(orig_fn)
+                new_relpaths.append(orig_rel)
+                kept_cnt += 1
+            elif sha in sha_to_official:
+                mapped_fn = sha_to_official[sha]
+                new_fnames.append(mapped_fn)
+                new_relpaths.append(f"media/{mapped_fn}")
+                mapped_cnt += 1
+            else:
+                new_fnames.append(orig_fn)
+                new_relpaths.append(orig_rel)
+                unmapped_ids.append(int(r["meme_id"]))
+        submit_catalog_df["meme_filename"] = new_fnames
+        submit_catalog_df["meme_relpath"] = new_relpaths
+        if unmapped_ids:
+            ensemble_scores = ensemble_scores.copy()
+            ensemble_scores[:, unmapped_ids] = -1e9
+        logger.info(
+            "Mapped %d / %d catalog memes to official meme_catalog.csv filenames "
+            "(exact=%d, via_sha256=%d, unmapped_masked=%d)",
+            kept_cnt + mapped_cnt,
+            len(submit_catalog_df),
+            kept_cnt,
+            mapped_cnt,
+            len(unmapped_ids),
+        )
+
     top_k = int(cfg.scoring.top_k)
     use_prefix = (
         cfg.submission.include_media_prefix
@@ -148,10 +192,10 @@ def predict_submission(
         else bool(include_media_prefix)
     )
     top20_ids = rank_topk_dedup(
-        ensemble_scores, catalog_df, k=top_k, include_media_prefix=use_prefix
+        ensemble_scores, submit_catalog_df, k=top_k, include_media_prefix=use_prefix
     )
 
-    ordered_cat = catalog_df.sort_values("meme_id").reset_index(drop=True)
+    ordered_cat = submit_catalog_df.sort_values("meme_id").reset_index(drop=True)
     col_key = "meme_relpath" if use_prefix else "meme_filename"
     id_to_name = ordered_cat[col_key].astype(str).tolist()
 
@@ -168,8 +212,16 @@ def predict_submission(
             )
     sub_df = pd.DataFrame(sub_rows)
 
+    if allowed_fnames is not None and not use_prefix:
+        unknown = sorted(set(sub_df["meme_filename"].astype(str)) - allowed_fnames)
+        if unknown:
+            raise ValueError(
+                f"Generated submission contains {len(unknown)} filenames not in meme_catalog.csv "
+                f"(sample: {unknown[:5]})"
+            )
+
     csv_path = sdir / "submission.csv"
-    sub_df.to_csv(csv_path, index=False)
+    sub_df.to_csv(csv_path, index=False, lineterminator="\n")
 
     zip_out = Path(output_zip) if output_zip is not None else (sdir / "submission.zip")
     ensure_dir(zip_out.parent)
@@ -179,10 +231,12 @@ def predict_submission(
     val_report = validate_submission_zip(
         zip_path=zip_out,
         expected_context_ids=cids,
-        catalog_df=catalog_df,
+        catalog_df=submit_catalog_df,
         include_media_prefix=use_prefix,
         top_k=top_k,
     )
+    if ext_catalog is not None:
+        val_report["mapped_to_meme_catalog"] = True
     logger.info("Submission validated: %s", json.dumps(val_report))
 
     if save_explanations:
